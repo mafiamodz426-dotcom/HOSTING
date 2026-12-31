@@ -1,0 +1,1967 @@
+import asyncio
+import os
+import sys
+import logging
+import subprocess
+import re
+import importlib.util
+import psutil
+import sqlite3
+import hashlib
+import json
+import zipfile
+import shutil
+import tempfile
+import time
+import html as html_lib
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.exceptions import TelegramConflictError
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, InputMediaPhoto
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiohttp import web
+import aiohttp
+from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+TOKEN = os.getenv('BOT_TOKEN')
+OWNER_ID_STR = os.getenv('OWNER_ID')
+ADMIN_ID_STR = os.getenv('ADMIN_ID')
+YOUR_USERNAME = os.getenv('YOUR_USERNAME')
+UPDATE_CHANNEL = os.getenv('UPDATE_CHANNEL')
+
+if not TOKEN:
+    logger.error("BOT_TOKEN not found in environment variables!")
+    raise ValueError("BOT_TOKEN is required. Please set it in .env file or environment variables.")
+
+if not OWNER_ID_STR or not ADMIN_ID_STR:
+    logger.error("OWNER_ID or ADMIN_ID not found in environment variables!")
+    raise ValueError("OWNER_ID and ADMIN_ID are required. Please set them in .env file.")
+
+try:
+    OWNER_ID = int(OWNER_ID_STR)
+    ADMIN_ID = int(ADMIN_ID_STR)
+except ValueError:
+    logger.error("OWNER_ID or ADMIN_ID must be valid integers!")
+    raise
+
+# Links & support: imported from data.db (changeable from /admin)
+UPDATE_CHANNEL = 'https://t.me/+IxXHBTRJChViOGFl'
+YOUR_USERNAME = '@MAFIAMODZ37'
+
+BASE_DIR = Path(__file__).parent.absolute()
+DATA_DIR = Path(os.getenv('DATA_DIR') or BASE_DIR)  # persistent disk ka path yahan dein
+UPLOAD_BOTS_DIR = DATA_DIR / 'upload_bots'
+IROTECH_DIR = DATA_DIR / 'inf'
+DATABASE_PATH = IROTECH_DIR / 'bot_data.db'
+
+FREE_USER_LIMIT = float('inf')
+SUBSCRIBED_USER_LIMIT = float('inf')
+ADMIN_LIMIT = 999
+OWNER_LIMIT = float('inf')
+
+UPLOAD_BOTS_DIR.mkdir(parents=True, exist_ok=True)
+IROTECH_DIR.mkdir(parents=True, exist_ok=True)
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+BOT_START_TIME = datetime.now()
+
+bot_scripts = {}
+user_subscriptions = {}
+user_files = {}
+user_favorites = {}
+banned_users = set()
+active_users = set()
+admin_ids = {ADMIN_ID, OWNER_ID}
+bot_locked = False
+bot_stats = {'total_uploads': 0, 'total_downloads': 0, 'total_runs': 0}
+
+def migrate_db():
+    logger.info("Running database migrations...")
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        
+        c.execute("PRAGMA table_info(user_files)")
+        columns = [row[1] for row in c.fetchall()]
+        if 'upload_date' not in columns:
+            logger.info("Adding upload_date column to user_files table...")
+            c.execute('ALTER TABLE user_files ADD COLUMN upload_date TEXT')
+            logger.info("upload_date column added successfully.")
+        
+        c.execute("PRAGMA table_info(active_users)")
+        columns = [row[1] for row in c.fetchall()]
+        if 'join_date' not in columns:
+            logger.info("Adding join_date column to active_users table...")
+            c.execute('ALTER TABLE active_users ADD COLUMN join_date TEXT')
+            logger.info("join_date column added successfully.")
+        if 'last_active' not in columns:
+            logger.info("Adding last_active column to active_users table...")
+            c.execute('ALTER TABLE active_users ADD COLUMN last_active TEXT')
+            logger.info("last_active column added successfully.")
+        
+        conn.commit()
+        conn.close()
+        logger.info("Database migrations completed successfully.")
+    except Exception as e:
+        logger.error(f"Database migration error: {e}", exc_info=True)
+
+def init_db():
+    logger.info(f"Initializing database at: {DATABASE_PATH}")
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        c.execute('''CREATE TABLE IF NOT EXISTS subscriptions
+                     (user_id INTEGER PRIMARY KEY, expiry TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS user_files
+                     (user_id INTEGER, file_name TEXT, file_type TEXT, upload_date TEXT,
+                      PRIMARY KEY (user_id, file_name))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS active_users
+                     (user_id INTEGER PRIMARY KEY, join_date TEXT, last_active TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS admins
+                     (user_id INTEGER PRIMARY KEY)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS banned_users
+                     (user_id INTEGER PRIMARY KEY, banned_date TEXT, reason TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS favorites
+                     (user_id INTEGER, file_name TEXT, PRIMARY KEY (user_id, file_name))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS bot_stats
+                     (stat_name TEXT PRIMARY KEY, stat_value INTEGER)''')
+        
+        c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (OWNER_ID,))
+        if ADMIN_ID != OWNER_ID:
+            c.execute('INSERT OR IGNORE INTO admins (user_id) VALUES (?)', (ADMIN_ID,))
+        
+        for stat in ['total_uploads', 'total_downloads', 'total_runs']:
+            c.execute('INSERT OR IGNORE INTO bot_stats (stat_name, stat_value) VALUES (?, 0)', (stat,))
+        
+        conn.commit()
+        conn.close()
+        logger.info("Database initialized successfully.")
+    except Exception as e:
+        logger.error(f"Database initialization error: {e}", exc_info=True)
+
+def load_data():
+    logger.info("Loading data from database...")
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        
+        c.execute('SELECT user_id, expiry FROM subscriptions')
+        for user_id, expiry in c.fetchall():
+            try:
+                user_subscriptions[user_id] = {'expiry': datetime.fromisoformat(expiry)}
+            except ValueError:
+                logger.warning(f"Invalid expiry date for user {user_id}")
+        
+        c.execute('SELECT user_id, file_name, file_type FROM user_files')
+        for user_id, file_name, file_type in c.fetchall():
+            if user_id not in user_files:
+                user_files[user_id] = []
+            user_files[user_id].append((file_name, file_type))
+        
+        c.execute('SELECT user_id FROM active_users')
+        active_users.update(user_id for (user_id,) in c.fetchall())
+        
+        c.execute('SELECT user_id FROM admins')
+        admin_ids.update(user_id for (user_id,) in c.fetchall())
+        
+        c.execute('SELECT user_id FROM banned_users')
+        banned_users.update(user_id for (user_id,) in c.fetchall())
+        
+        c.execute('SELECT user_id, file_name FROM favorites')
+        for user_id, file_name in c.fetchall():
+            if user_id not in user_favorites:
+                user_favorites[user_id] = []
+            user_favorites[user_id].append(file_name)
+        
+        c.execute('SELECT stat_name, stat_value FROM bot_stats')
+        for stat_name, stat_value in c.fetchall():
+            bot_stats[stat_name] = stat_value
+        
+        conn.close()
+        logger.info(f"Data loaded: {len(active_users)} users, {len(banned_users)} banned, {len(admin_ids)} admins.")
+    except Exception as e:
+        logger.error(f"Error loading data: {e}", exc_info=True)
+
+init_db()
+migrate_db()
+load_data()
+
+# ── AUTO DEPENDENCY INSTALLER ────────────────────────
+# Import name → actual pip package name (jab dono alag hote hain)
+IMPORT_TO_PIP = {
+    'telebot': 'pyTelegramBotAPI',
+    'telegram': 'python-telegram-bot',
+    'pyrogram': 'pyrogram',
+    'tgcrypto': 'TgCrypto',
+    'PIL': 'Pillow',
+    'cv2': 'opencv-python-headless',
+    'bs4': 'beautifulsoup4',
+    'yaml': 'PyYAML',
+    'dotenv': 'python-dotenv',
+    'Crypto': 'pycryptodome',
+    'Cryptodome': 'pycryptodomex',
+    'jwt': 'PyJWT',
+    'dateutil': 'python-dateutil',
+    'discord': 'discord.py',
+    'yt_dlp': 'yt-dlp',
+    'youtube_dl': 'youtube-dl',
+    'sklearn': 'scikit-learn',
+    'websocket': 'websocket-client',
+    'serial': 'pyserial',
+}
+
+# Python built-in modules — inhe kabhi install karne ki koshish nahi karni
+STDLIB_MODULES = set(sys.stdlib_module_names) if hasattr(sys, 'stdlib_module_names') else {
+    'os', 'sys', 'time', 'json', 're', 'math', 'random', 'datetime', 'collections',
+    'itertools', 'functools', 'subprocess', 'threading', 'asyncio', 'socket', 'io',
+    'sqlite3', 'hashlib', 'base64', 'logging', 'pathlib', 'shutil', 'zipfile',
+    'urllib', 'http', 'email', 'csv', 'string', 'copy', 'typing', 'traceback',
+    'signal', 'struct', 'queue', 'multiprocessing', 'abc', 'enum', 'uuid', 'glob'
+}
+
+def extract_imports(file_path):
+    """File ke andar se saare top-level 'import X' / 'from X import Y' nikalta hai"""
+    modules = set()
+    try:
+        content = Path(file_path).read_text(errors='ignore')
+        for match in re.finditer(r'^\s*(?:import|from)\s+([a-zA-Z0-9_\.]+)', content, re.MULTILINE):
+            top_module = match.group(1).split('.')[0]
+            modules.add(top_module)
+    except Exception as e:
+        logger.error(f"Import extraction error: {e}")
+    return modules
+
+def install_missing_dependencies(file_path, timeout=90, total=270):
+    """Script mein use ho rahi libraries check karke jo missing hain unhe pip se install karta hai.
+    Returns: (installed_list, failed_list)"""
+    modules = extract_imports(file_path)
+    installed, failed = [], []
+    deadline = time.monotonic() + total
+
+    for mod in modules:
+        if mod in STDLIB_MODULES or mod in ('__future__',):
+            continue
+        folder = Path(file_path).parent
+        if (folder / f'{mod}.py').exists() or (folder / mod).is_dir():
+            continue  # local module
+        if importlib.util.find_spec(mod) is not None:
+            continue  # already installed
+
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired('pip', total)
+        pip_name = IMPORT_TO_PIP.get(mod, mod)
+        try:
+            result = subprocess.run(
+                [sys.executable, '-m', 'pip', 'install', pip_name, '--break-system-packages', '--quiet'],
+                capture_output=True, text=True, timeout=min(timeout, left)
+            )
+            if result.returncode == 0:
+                installed.append(pip_name)
+            else:
+                failed.append(pip_name)
+        except Exception as e:
+            logger.error(f"pip install error for {pip_name}: {e}")
+            failed.append(pip_name)
+
+    return installed, failed
+
+
+# ── MENUS, BUILDS, PLANS, PAYMENTS, ADMIN ─────────────
+FREE_SLOTS = 1
+FREE_RAM_MB = 256
+E = html_lib.escape
+starting = set()
+INSTALL_LIMIT = 270  # nayi library download ki max seema (seconds)
+FREE_RUN_MINUTES = 300  # free bot 5 ghante baad band (admin panel se badal sakte hain)
+
+def q(sql, params=()):
+    conn = sqlite3.connect(DATABASE_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.execute(sql, params)
+        rows = cur.fetchall()
+        conn.commit()
+        return rows if sql.lstrip().upper().startswith('SELECT') else cur.lastrowid
+    finally:
+        conn.close()
+
+def one(sql, params=()):
+    r = q(sql, params)
+    return r[0] if r else None
+
+for _s in (
+    'CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, days INTEGER, price INTEGER, ram INTEGER, slots INTEGER)',
+    'CREATE TABLE IF NOT EXISTS premium(user_id INTEGER PRIMARY KEY, plan TEXT, expiry TEXT, slots INTEGER, ram INTEGER, warned INTEGER DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS bots(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, path TEXT, kind TEXT, status TEXT, running INTEGER DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, plan_id INTEGER, status TEXT, created TEXT)',
+    'CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)',
+):
+    q(_s)
+
+if 'started' not in [r[1] for r in sqlite3.connect(DATABASE_PATH).execute('PRAGMA table_info(bots)')]:
+    q('ALTER TABLE bots ADD COLUMN started TEXT')
+
+q('CREATE TABLE IF NOT EXISTS names(user_id INTEGER PRIMARY KEY, name TEXT)')
+def setting(key, default=''):
+    r = one('SELECT value FROM settings WHERE key=?', (key,))
+    return r['value'] if r else default
+
+def set_setting(key, value):
+    q('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, value))
+
+# Back/Cancel blue, Stop/Delete red, baaki green
+def button_color(text):
+    if any(w in text for w in ('Stop', 'Delete', 'Remove', 'Reject', '🔨 Ban', 'Turn ON Maintenance')):
+        return 'danger'
+    if any(w in text for w in ('Back', 'Cancel', 'Logs', 'Log File', 'Refresh', 'Update Code', 'Files', 'Prev', 'Next')):
+        return 'primary'
+    return 'success'
+
+class ButtonColors(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot_, method):
+        m = getattr(method, 'reply_markup', None)
+        if isinstance(m, InlineKeyboardMarkup):
+            method.reply_markup = InlineKeyboardMarkup(inline_keyboard=[[
+                b.model_copy(update={'style': button_color(b.text)})
+                for b in row] for row in m.inline_keyboard])
+        return await make_request(bot_, method)
+
+bot.session.middleware(ButtonColors())
+
+conflict_warned = False
+
+class ConflictWarning(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot_, method):
+        global conflict_warned
+        try:
+            return await make_request(bot_, method)
+        except TelegramConflictError:
+            if not conflict_warned:
+                conflict_warned = True
+                try:
+                    await bot_.send_message(OWNER_ID, "⚠️ Isi BOT_TOKEN se bot do jagah chal raha hai. "
+                                            "Baaki sab band karein ya BotFather mein token revoke karein.")
+                except Exception:
+                    pass
+            raise
+
+bot.session.middleware(ConflictWarning())
+
+async def ban_guard(handler, event, data):
+    u = event.from_user
+    if u and u.id not in admin_ids:
+        if u.id in banned_users:
+            return await event.answer("🚫 You are banned from using this bot.")
+        if bot_locked:
+            if isinstance(event, types.CallbackQuery):
+                await event.answer("🛠 Under maintenance. Please try again shortly.", show_alert=True)
+            else:
+                await remove(u.id, event.message_id)
+            return await show(u.id, maintenance_text(), fresh=not isinstance(event, types.CallbackQuery))
+    return await handler(event, data)
+
+dp.message.outer_middleware(ban_guard)
+dp.callback_query.outer_middleware(ban_guard)
+
+q('CREATE TABLE IF NOT EXISTS phones(user_id INTEGER PRIMARY KEY, phone TEXT)')
+for _col in ('created TEXT', 'restarts INTEGER DEFAULT 0', 'crashes INTEGER DEFAULT 0'):
+    try:
+        q(f'ALTER TABLE bots ADD COLUMN {_col}')
+    except sqlite3.OperationalError:
+        pass
+q("UPDATE bots SET status='approved' WHERE status='pending'")  # approval system hata diya
+for _sql in ('ALTER TABLE bots ADD COLUMN bot_username TEXT', 'ALTER TABLE bots ADD COLUMN dm_id TEXT',
+             'ALTER TABLE payments ADD COLUMN proof TEXT'):
+    try:
+        q(_sql)
+    except sqlite3.OperationalError:
+        pass
+
+# ── DATA IMPORTED FROM data.db ─────────────────────────
+SEED = {
+    'subscriptions': (['user_id', 'expiry'], [
+        (8374180701, '2027-01-29T17:56:46.391376'),
+    ]),
+    'user_files': (['user_id', 'file_name', 'file_type', 'upload_date'], [
+        (8469529866, '4_main__1___1_.py', 'py', '2026-12-31T02:04:08.345162'),
+        (8374180701, '9_main__1_.py', 'py', '2026-12-31T04:54:20.232039'),
+        (8374180701, '10_main__1_.py', 'py', '2026-12-31T07:15:52.564676'),
+    ]),
+    'active_users': (['user_id', 'join_date', 'last_active'], [
+        (8199385028, '2026-12-31T00:59:28.627595', '2026-12-31T03:04:25.371662'),
+        (8374180701, '2026-12-30T17:55:07.025295', '2026-12-31T08:15:36.445403'),
+        (8469529866, '2026-12-31T01:56:27.111221', '2026-12-31T05:29:44.984155'),
+        (8787808647, '2026-12-31T02:43:10.213118', '2026-12-31T02:43:32.109738'),
+        (9146157801, '2026-12-31T06:05:10.208841', '2026-12-31T07:16:34.492522'),
+    ]),
+    'admins': (['user_id'], [
+        (8374180701,),
+    ]),
+    'bot_stats': (['stat_name', 'stat_value'], [
+        ('total_uploads', 10),
+        ('total_downloads', 0),
+        ('total_runs', 24),
+    ]),
+    'plans': (['id', 'name', 'days', 'price', 'ram', 'slots'], [
+        (1, '3 Days Plan', 3, 39, 256, 1),
+        (2, '10 Days Plan', 10, 89, 512, 2),
+        (3, '30 Days Plan', 30, 159, 1024, 5),
+    ]),
+    'premium': (['user_id', 'plan', 'expiry', 'slots', 'ram', 'warned'], [
+        (8374180701, '30 Days Plan', '2027-01-29T17:56:46.391376', 5, 1024, 0),
+    ]),
+    'bots': (['id', 'user_id', 'name', 'path', 'kind', 'status', 'running', 'started', 'created', 'restarts', 'crashes'], [
+        (4, 8469529866, '4_main__1___1_.py', '/app/upload_bots/8469529866/4/main__1___1_.py', 'free', 'approved', 1, '2026-12-31T08:16:21.791108', '2026-12-31T02:04:06.957154', 0, 0),
+        (9, 8374180701, '9_main__1_.py', '/app/upload_bots/8374180701/9/main__1_.py', 'paid', 'approved', 1, '2026-12-31T04:54:21.267097', '2026-12-31T04:54:18.373929', 0, 0),
+        (10, 8374180701, '10_main__1_.py', '/app/upload_bots/8374180701/10/main__1_.py', 'paid', 'approved', 1, '2026-12-31T07:15:53.693436', '2026-12-31T07:15:49.789037', 0, 0),
+    ]),
+    'payments': (['id', 'user_id', 'plan_id', 'status', 'created'], [
+        (1, 8374180701, 3, 'approved', '2026-12-30T17:56:42.834674'),
+    ]),
+    'settings': (['key', 'value'], [
+        ('unseeded', '1'),
+        ('ask:8374180701', '2'),
+        ('qr', 'AgACAgUAAxkBAAMGazVFjncyjyiWiDRLQrcz57icxBYAAiAaaxt_5qhViDI3njomXMgBAAMCAANtAAM9BA'),
+        ('ask:8199385028', '32'),
+        ('updates', 'https://t.me/+IxXHBTRJChViOGFl'),
+        ('support', '@MAFIAMODZ37'),
+        ('ask:8469529866', '60'),
+        ('dash:8199385028', '70'),
+        ('ask:8787808647', '82'),
+        ('dash:8787808647', '85'),
+        ('logo_home', 'AgACAgUAAxkBAANYazXES1IR5tMAAVCVasvfOQABdUwqcgACMBRrG8umqVWMG__XRzZaLQEAAwIAA3kAAz0E'),
+        ('logo_profile', 'AgACAgUAAxkBAANYazXES1IR5tMAAVCVasvfOQABdUwqcgACMBRrG8umqVWMG__XRzZaLQEAAwIAA3kAAz0E'),
+        ('logo_create', 'AgACAgUAAxkBAANYazXES1IR5tMAAVCVasvfOQABdUwqcgACMBRrG8umqVWMG__XRzZaLQEAAwIAA3kAAz0E'),
+        ('logo_mybots', 'AgACAgUAAxkBAANYazXES1IR5tMAAVCVasvfOQABdUwqcgACMBRrG8umqVWMG__XRzZaLQEAAwIAA3kAAz0E'),
+        ('logo_bot', 'AgACAgUAAxkBAANYazXES1IR5tMAAVCVasvfOQABdUwqcgACMBRrG8umqVWMG__XRzZaLQEAAwIAA3kAAz0E'),
+        ('free_minutes', '90'),
+        ('ask:9146157801', '113'),
+        ('dash:8469529866', '117'),
+        ('dash:9146157801', '123'),
+        ('dash:8374180701', '125'),
+    ]),
+    'names': (['user_id', 'name'], [
+        (8199385028, 'ADMIN PANEL'),
+        (8374180701, '꧁ད 𝘿𝙄𝙋𝘼𝙉𝙆𝘼𝙍 𝘽𝘼𝙃𝙄 ཌ꧂'),
+        (9146157801, 'HeckerYT'),
+    ]),
+    'phones': (['user_id', 'phone'], [
+        (8199385028, '916367904565'),
+        (8374180701, '917250550986'),
+        (8469529866, '918853966695'),
+        (8787808647, '917986615752'),
+        (9146157801, '919109449954'),
+    ]),
+}
+
+def import_seed():
+    """Runs once. A new database gets everything; an existing one only gets missing rows."""
+    if setting('seed_v1'):
+        return
+    mode = 'IGNORE' if one('SELECT 1 FROM active_users') else 'REPLACE'
+    for table, (cols, rows) in SEED.items():
+        for row in rows:
+            data = dict(zip(cols, row))
+            if table == 'bots':  # purana server path -> is server ka path
+                data['path'] = str(UPLOAD_BOTS_DIR / data['path'].split('upload_bots/', 1)[-1])
+            q(f"INSERT OR {mode} INTO {table}({','.join(data)}) VALUES({','.join('?' * len(data))})", tuple(data.values()))
+    set_setting('free_minutes', '300')  # free bot: 5 hours
+    set_setting('seed_v1', '1')
+    load_data()
+
+import_seed()
+bot_locked = setting('maintenance') == '1'
+
+# ── PREMIUM UI HELPERS ─────────────────────────────────
+BRAND = "GLOUD HOSTNG"
+
+def head(title, sub=''):
+    return f"💠 <b>{title}</b> 💠\n<code>━━━━━━━━━━━━━━━━━━━━</code>\n" + (f"<i>✨ {sub}</i>\n" if sub else '') + "\n"
+
+def box(*lines):
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>\n"
+
+def bar(done, total=10):
+    n = max(0, min(10, round(10 * done / total))) if total else 0
+    return '▰' * n + '▱' * (10 - n)
+
+def duration(minutes):
+    h, m = divmod(int(minutes), 60)
+    return ' '.join(x for x in (f"{h} hour{'s' if h != 1 else ''}" if h else '', f"{m} min" if m else '') if x)
+
+DEFAULT_MAINTENANCE = ("Our engineers are upgrading the cloud to make it faster and more reliable.\n"
+                       "Your hosted bots and data are safe.\n\nPlease check back shortly. Thank you for your patience. 💙")
+
+def maintenance_text():
+    return (head("SYSTEM MAINTENANCE", f"{BRAND} CLOUD")
+            + box("🛠 <b>We are currently under maintenance</b>", "", E(setting('mtext') or DEFAULT_MAINTENANCE))
+            + box("📊 Status: 🟠 Upgrade in progress", f"📞 Support: {E(setting('support', YOUR_USERNAME))}"))
+
+def set_maintenance(on):
+    global bot_locked
+    bot_locked = on
+    set_setting('maintenance', '1' if on else '0')
+
+
+def logo(place):
+    return setting(f'logo_{place}') or setting('logo_home') or None
+
+async def phone_gate(handler, event, data):
+    u = event.from_user
+    if not u or getattr(event, 'contact', None) or one('SELECT 1 FROM phones WHERE user_id=?', (u.id,)):
+        return await handler(event, data)
+    if isinstance(event, types.CallbackQuery):
+        await event.answer()
+    kb = types.ReplyKeyboardMarkup(keyboard=[[types.KeyboardButton(text="📱 Verify My Number", request_contact=True, style="success")]],
+                                   resize_keyboard=True, one_time_keyboard=True)
+    old_prompt = int(setting(f'ask:{u.id}', '0'))
+    if old_prompt:
+        await remove(u.id, old_prompt)
+    if isinstance(event, types.Message) and event.text:
+        await remove(u.id, event.message_id)
+    prompt = await bot.send_message(u.id, "🔐 <b>NUMBER VERIFICATION</b>\n━━━━━━━━━━━━━━\n"
+                                    "Bot use karne ke liye neeche button dabakar apna number verify karein.\n\n"
+                                    "ℹ️ Aapka naam, username, ID aur number bot owner ko milega (account aur support ke liye).",
+                                    reply_markup=kb, parse_mode="HTML")
+    set_setting(f'ask:{u.id}', str(prompt.message_id))
+
+dp.message.outer_middleware(phone_gate)
+dp.callback_query.outer_middleware(phone_gate)
+
+@dp.message(F.contact)
+async def got_contact(m: types.Message, state: FSMContext):
+    if m.contact.user_id != m.from_user.id:
+        return await m.answer("❌ Apna khud ka number button se bhejein.")
+    q('INSERT OR REPLACE INTO phones VALUES(?,?)', (m.from_user.id, m.contact.phone_number))
+    x = await m.answer("✅ Verified!", reply_markup=types.ReplyKeyboardRemove())
+    await remove(m.from_user.id, x.message_id)
+    register_user(m.from_user.id)
+    u = m.from_user
+    try:
+        await bot.send_message(OWNER_ID, f"✅ New verified user\n👤 {u.full_name}\n🔗 @{u.username or '-'}\n🆔 {u.id}\n📱 {m.contact.phone_number}")
+    except Exception as e:
+        logger.warning(f"Owner notify failed: {e}")
+    await remove(m.from_user.id, m.message_id)
+    await remove(m.from_user.id, int(setting(f'ask:{m.from_user.id}', '0')))
+    await show(m.from_user.id, main_text(m.from_user), main_kb(m.from_user.id), logo('home'), fresh=True)
+
+def B(text, data=None, url=None):
+    return InlineKeyboardButton(text=text, url=url) if url else InlineKeyboardButton(text=text, callback_data=data)
+
+def KB(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
+
+BACK = [B("🔙 Back", "home")]
+ABACK = [B("🔙 Back", "adm")]
+
+def visible_len(text):
+    return len(html_lib.unescape(re.sub(r'<[^>]+>', '', text)).encode('utf-16-le')) // 2
+
+async def show(uid, text, kb=None, photo=None, fresh=False):
+    """Keep exactly one dashboard message in the user's chat."""
+    old = int(setting(f'dash:{uid}', '0'))
+    if photo and visible_len(text) > 1024:
+        photo = None
+    if old and not fresh:
+        try:
+            if photo:
+                await bot.edit_message_media(media=InputMediaPhoto(media=photo, caption=text, parse_mode="HTML"),
+                                             chat_id=uid, message_id=old, reply_markup=kb)
+                return
+            try:
+                await bot.edit_message_text(text=text, chat_id=uid, message_id=old, reply_markup=kb, parse_mode="HTML")
+            except Exception as e:
+                # dashboard photo wala hai: caption badlo, naya message mat bhejo
+                if 'no text in the message' not in str(e) or visible_len(text) > 1024:
+                    raise
+                await bot.edit_message_caption(chat_id=uid, message_id=old, caption=text,
+                                               reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception as e:
+            if 'not modified' in str(e):
+                return
+            logger.info(f"Dashboard edit failed, resending: {e}")
+    if photo:
+        msg = await bot.send_photo(uid, photo, caption=text, reply_markup=kb, parse_mode="HTML")
+    else:
+        msg = await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
+    set_setting(f'dash:{uid}', str(msg.message_id))
+    if old:
+        await remove(uid, old)
+
+async def remove(uid, message_id):
+    try:
+        await bot.delete_message(uid, message_id)
+    except Exception:
+        pass
+
+async def use_tapped(c):
+    uid, mid = c.from_user.id, c.message.message_id
+    old = int(setting(f'dash:{uid}', '0'))
+    if old != mid:
+        set_setting(f'dash:{uid}', str(mid))
+        if old:
+            await remove(uid, old)
+
+async def say(target, text, kb=None, photo=None):
+    uid = target.from_user.id
+    if isinstance(target, types.CallbackQuery):
+        if target.data != 'cancel':
+            await use_tapped(target)
+        try:
+            await target.answer()
+        except Exception:
+            pass
+        await show(uid, text, kb, photo)
+    else:
+        await remove(uid, target.message_id)
+        # /start aur /admin par naya dashboard, baaki sab usi message mein
+        await show(uid, text, kb, photo, fresh=(target.text or '').startswith('/'))
+
+async def notify(uid, text, kb=None):
+    try:
+        await show(uid, text, kb or KB([B("🔙 Back", "home")]), fresh=True)
+    except Exception as e:
+        logger.warning(f"Cannot message {uid}: {e}")
+
+def premium(uid):
+    r = one('SELECT * FROM premium WHERE user_id=?', (uid,))
+    return r if r and datetime.fromisoformat(r['expiry']) > datetime.now() else None
+
+def slots(uid):
+    p = premium(uid)
+    return p['slots'] if p else int(setting('free_slots', str(FREE_SLOTS)))
+
+def unlimited(uid):
+    return uid in admin_ids or bool(premium(uid))
+
+def free_minutes():
+    return int(setting('free_minutes', str(FREE_RUN_MINUTES)))
+
+def bot_count(uid):
+    return one("SELECT COUNT(*) n FROM bots WHERE user_id=? AND status!='rejected'", (uid,))['n']
+
+def key_of(b):
+    return f"{b['user_id']}_{b['name']}"
+
+def alive(b):
+    i = bot_scripts.get(key_of(b))
+    return bool(i and i['process'].poll() is None)
+
+# ── PROCESS CONTROL ──
+def child_env():
+    # Never pass BOT_TOKEN / ADMIN_PASSWORD to hosted bots
+    return {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'SYSTEMROOT') if k in os.environ}
+
+async def start_bot(b, resume=False):
+    if b['id'] in starting:
+        return False, "This bot is already starting."
+    starting.add(b['id'])
+    try:
+        return await _launch(b, resume)
+    except subprocess.TimeoutExpired:
+        return False, "Libraries took too long to install. Remove unused libraries and try again."
+    except Exception as e:
+        logger.error(f"Start failed for bot {b['id']}: {e}")
+        return False, "The bot could not be started. Check the code and try again."
+    finally:
+        starting.discard(b['id'])
+
+async def _launch(b, resume):
+    path = Path(b['path'])
+    if not path.exists():
+        return False, "File not found. Please upload it again."
+    if alive(b):
+        return False, "This bot is already running."
+    if b['status'] != 'approved':
+        return False, "This bot is not approved yet."
+    if b['kind'] == 'paid' and not premium(b['user_id']):
+        return False, "Your plan has expired. Please buy a new plan."
+    running = sum(1 for x in q('SELECT * FROM bots WHERE user_id=?', (b['user_id'],)) if alive(x))
+    if running >= slots(b['user_id']):
+        return False, "All your slots are in use. Stop another bot first."
+    log = open(path.parent / 'bot.log', 'w')
+    req = path.parent / 'requirements.txt'
+    if path.suffix == '.py':
+        if req.exists():
+            await asyncio.to_thread(subprocess.run, [sys.executable, '-m', 'pip', 'install', '-r', str(req), '--quiet'],
+                                    stdout=log, stderr=log, env=child_env(), timeout=INSTALL_LIMIT)
+        else:
+            await asyncio.to_thread(install_missing_dependencies, path, 90, INSTALL_LIMIT)
+    started = datetime.fromisoformat(b['started']) if resume and b['started'] else datetime.now()
+    cmd = [sys.executable, '-u', str(path)] if path.suffix == '.py' else ['node', str(path)]
+    proc = subprocess.Popen(cmd, cwd=str(path.parent), stdout=log, stderr=log, env={**child_env(), 'BOT_USERNAME': b['bot_username'] or '',
+                             'OWNER_ID': b['dm_id'] or '', 'ADMIN_ID': b['dm_id'] or ''})
+    bot_scripts[key_of(b)] = {'process': proc, 'file_name': b['name'], 'script_owner_id': b['user_id'],
+                              'start_time': started, 'type': path.suffix[1:], 'log_file': log,
+                              'bot_id': b['id'], 'restarts': 0}
+    q('UPDATE bots SET running=1, started=? WHERE id=?', (started.isoformat(), b['id']))
+    q("UPDATE bot_stats SET stat_value=stat_value+1 WHERE stat_name='total_runs'")
+    return True, "Bot started."
+
+def _stop_script(key):
+    info = bot_scripts.pop(key, None)
+    if not info:
+        return False
+    q('UPDATE bots SET running=0 WHERE id=?', (info['bot_id'],))
+    try:
+        parent = psutil.Process(info['process'].pid)
+        for p in parent.children(recursive=True) + [parent]:
+            p.kill()
+    except psutil.Error:
+        pass
+    info['log_file'].close()
+    return True
+
+def delete_bot(b):
+    _stop_script(key_of(b))
+    q('DELETE FROM bots WHERE id=?', (b['id'],))
+    q('DELETE FROM user_files WHERE user_id=? AND file_name=?', (b['user_id'], b['name']))
+    user_files[b['user_id']] = [f for f in user_files.get(b['user_id'], []) if f[0] != b['name']]
+    shutil.rmtree(UPLOAD_BOTS_DIR / str(b['user_id']) / str(b['id']), ignore_errors=True)
+
+# ── MAIN MENU ──
+class S(StatesGroup):
+    uname = State(); dmid = State(); code = State(); update = State(); proof = State(); admin = State()
+
+def register_user(uid):
+    now = datetime.now().isoformat()
+    active_users.add(uid)
+    q('INSERT OR IGNORE INTO active_users(user_id,join_date,last_active) VALUES(?,?,?)', (uid, now, now))
+    q('UPDATE active_users SET last_active=? WHERE user_id=?', (now, uid))
+
+def main_text(u):
+    mine = q('SELECT * FROM bots WHERE user_id=?', (u.id,))
+    run, total, p = sum(alive(b) for b in mine), slots(u.id), premium(u.id)
+    plan = f"💎 {E(p['plan'])}" if p else "🆓 FREE"
+    return (f"💠✨ <b>{BRAND}</b> ✨💠\n<code>━━━━━ PREMIUM CLOUD ━━━━━</code>\n\n"
+            f"👋 Welcome, <b>{E(u.full_name)}</b>\n\n"
+            + box("👑 <b>MEMBERSHIP</b>", f"┣ 🆔 <code>{u.id}</code>", f"┗ 🏆 Plan: <b>{plan}</b>")
+            + box("📡 <b>LIVE DASHBOARD</b>", f"┣ 🟢 Running: <b>{run}</b>", f"┣ 🔴 Stopped: <b>{len(mine) - run}</b>",
+                  f"┗ 📦 Slots: <b>{len(mine)}/{total}</b>  {bar(len(mine), total)}")
+            + box(f"🚀 <b>{DEPLOY_SECONDS} SEC DEPLOY</b>", "🐍 Python  •  🟩 Node.js  •  ♻️ Auto-restart",
+                  "💎 Premium: 24/7 online" if p or u.id in admin_ids else f"🆓 Free session: {duration(free_minutes())}")
+            + "👇 <i>Choose an option</i>")
+
+def main_kb(uid):
+    extra = [[B("👑 ADMIN PANEL 👑", "adm")]] if uid in admin_ids else []
+    return KB([B("🚀 CREATE NEW BOT 🚀", "build")],
+              [B("📁 My Bots", "mybots"), B("👤 My Profile", "profile")],
+              [B("📢 Updates", url=setting('updates', UPDATE_CHANNEL)), B("📞 Support", "support")],
+              [B("💎 Premium Plans", "premium"), B("📖 How It Works", "help")], *extra)
+
+@dp.callback_query(F.data == "help")
+async def help_menu(c):
+    await say(c, head("HOW IT WORKS", "4 easy steps")
+              + box("1️⃣ Tap <b>Create Bot</b>", "2️⃣ Send any name for your bot", "3️⃣ Upload your file",
+                    f"4️⃣ Live in {DEPLOY_SECONDS} seconds")
+              + box(f"🆓 <b>Free:</b> stops after {duration(free_minutes())}. Start it again from My Bots.",
+                    "💎 <b>Premium:</b> runs 24/7"), KB([B("🚀 Create Bot", "build")], BACK))
+
+@dp.message(Command("start"))
+async def cmd_start(m: types.Message, state: FSMContext):
+    await state.clear()
+    q('INSERT OR REPLACE INTO names VALUES(?,?)', (m.from_user.id, m.from_user.full_name[:40]))
+    register_user(m.from_user.id)
+    await say(m, main_text(m.from_user), main_kb(m.from_user.id), logo('home'))
+
+@dp.callback_query(F.data == "home")
+async def home(c, state: FSMContext):
+    await state.clear()
+    register_user(c.from_user.id)
+    await say(c, main_text(c.from_user), main_kb(c.from_user.id), logo('home'))
+
+def profile_text(u):
+    p = premium(u.id)
+    r = one('SELECT join_date FROM active_users WHERE user_id=?', (u.id,))
+    joined = f"{datetime.fromisoformat(r['join_date']):%d %b %Y}" if r and r['join_date'] else '-'
+    mine = q('SELECT * FROM bots WHERE user_id=?', (u.id,))
+    total = slots(u.id)
+    paid = one("SELECT COALESCE(SUM(pl.price),0) n FROM payments pm JOIN plans pl ON pl.id=pm.plan_id "
+               "WHERE pm.user_id=? AND pm.status='approved'", (u.id,))['n']
+    if p:
+        end = datetime.fromisoformat(p['expiry'])
+        valid = f"{end:%d %b %Y} ({max(0, (end - datetime.now()).days)} days left)"
+    else:
+        valid = 'Lifetime (Free)'
+    return (head("MY PROFILE", "Premium Member Card")
+            + box(f"🙋 <b>{E(u.full_name)}</b>", f"🔗 {'@' + u.username if u.username else 'No username'}",
+                  f"🆔 <code>{u.id}</code>", f"📅 Member since: <b>{joined}</b>")
+            + box(f"👑 Rank: <b>{E(p['plan']) if p else 'Free Member'}</b>", f"⏳ Valid: <b>{valid}</b>",
+                  f"🧠 RAM per bot: <b>{p['ram'] if p else FREE_RAM_MB} MB</b>",
+                  f"⏱ Run time: <b>{'24/7' if unlimited(u.id) else duration(free_minutes()) + ' per start'}</b>")
+            + box(f"🤖 Bots: <b>{len(mine)} / {total}</b>", bar(len(mine), total),
+                  f"▶️ Online now: <b>{sum(alive(b) for b in mine)}</b>", f"💳 Total spent: <b>₹{paid}</b>"))
+
+@dp.callback_query(F.data == "profile")
+async def profile(c):
+    pic = None
+    try:
+        r = await bot.get_user_profile_photos(c.from_user.id, limit=1)
+        if r.total_count:
+            pic = r.photos[0][-1].file_id
+    except Exception:
+        pass
+    await say(c, profile_text(c.from_user), KB([B("📁 My Bots", "mybots"), B("💎 Upgrade", "premium")], BACK), pic or logo('profile'))
+
+@dp.callback_query(F.data == "support")
+async def support(c):
+    await say(c, head("VIP SUPPORT", "We are here to help") + box(f"📞 Contact: <b>{E(setting('support', YOUR_USERNAME))}</b>"), KB(BACK))
+
+# ── CREATE BOT ──
+def step(n, title, *lines):
+    return head("CREATE BOT", f"Step {n} of 2") + bar(n, 2) + "\n\n" + box(f"<b>{title}</b>", *lines)
+
+CANCEL = KB([B("❌ Cancel", "home")])
+
+@dp.callback_query(F.data == "build")
+async def build(c, state: FSMContext):
+    await state.clear()
+    uid = c.from_user.id
+    if bot_count(uid) >= slots(uid):
+        return await say(c, head("SLOTS FULL") + box("Delete a bot or upgrade your plan."),
+                         KB([B("📁 My Bots", "mybots"), B("💎 Premium", "premium")], BACK))
+    await state.set_state(S.uname)
+    await say(c, step(1, "✏️ Apne bot ka naam likhein", "Koi bhi naam. Yahi My Bots mein dikhega."), CANCEL, logo('create'))
+
+@dp.message(S.uname, F.text, ~F.text.startswith('/'))
+async def got_uname(m: types.Message, state: FSMContext):
+    name = ' '.join(m.text.split())
+    if not 1 <= len(name) <= 30:
+        return await say(m, step(1, "❌ Naam 1 se 30 akshar ka rakhein"), CANCEL, logo('create'))
+    await state.update_data(bot_username=name, dm_id=str(m.from_user.id))
+    await state.set_state(S.code)
+    await say(m, step(2, "📤 Apni file bhejein", ".py, .js ya .zip (max 20 MB)",
+                      f"⚡ Deploy time: <b>{DEPLOY_SECONDS} seconds</b>",
+                      "<i>File ki copy admin ko bhi jaati hai.</i>"), CANCEL, logo('create'))
+
+def find_main(folder):
+    for n in ('main.py', 'bot.py', 'app.py', 'index.js', 'main.js', 'bot.js'):
+        hits = sorted(folder.rglob(n), key=lambda p: len(p.parts))
+        if hits:
+            return hits[0]
+    code = [p for p in folder.rglob('*') if p.suffix in ('.py', '.js')]
+    return code[0] if len(code) == 1 else None
+
+async def send_admins(doc, user, title):
+    for a in admin_ids - {user.id}:  # apni hi chat mein file dobara na aaye
+        try:
+            await bot.send_document(a, doc.file_id, parse_mode="HTML",
+                caption=f"📥 <b>{title}</b>\nUser: {E(user.full_name)} (<code>{user.id}</code>)")
+        except Exception as e:
+            logger.warning(f"Cannot reach admin {a}: {e}")
+
+async def save_upload(doc, folder):
+    fname = re.sub(r'[^A-Za-z0-9._-]', '_', Path(doc.file_name or 'bot.py').name)[-30:]
+    ext = Path(fname).suffix.lower()
+    if ext not in ('.py', '.js', '.zip') or doc.file_size > 20 * 1024 * 1024:
+        raise ValueError("Only .py, .js or .zip files up to 20 MB are supported.")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / fname
+    await bot.download(doc, destination=path)
+    if ext == '.zip':
+        with zipfile.ZipFile(path) as z:
+            if sum(i.file_size for i in z.infolist()) > 100 * 1024 * 1024:
+                raise ValueError("ZIP is too large after extraction.")
+            z.extractall(folder)
+        path = find_main(folder)
+        if not path:
+            raise ValueError("No start file found in the ZIP.")
+    return fname, path
+
+DEPLOY_SECONDS = 7  # progress animation ki lambai
+LINE = "◈━━━━━━━━━━━━━━━◈"
+deploy_tasks = set()
+
+def spawn(coro):
+    task = asyncio.create_task(coro)
+    deploy_tasks.add(task)
+    task.add_done_callback(deploy_tasks.discard)
+
+async def show_result(uid, bid, ok, msg):
+    b = one('SELECT * FROM bots WHERE id=?', (bid,))
+    if not b:
+        return
+    if ok and not alive(b):
+        ok, msg = False, "The bot stopped right after starting. Check the Log File in My Bots."
+    p = premium(uid)
+    plan = (f"💎 {E(p['plan'])} · valid till {datetime.fromisoformat(p['expiry']):%d %b %Y}" if p
+            else "👑 Admin · 24/7" if uid in admin_ids else f"🆓 Free · stops after {duration(free_minutes())}")
+    await show(uid, head("🎉 BOT DEPLOYED" if ok else "❌ DEPLOY FAILED")
+                    + box(f"🤖 <b>{E(b['bot_username'] or b['name'])}</b>", f"🆔 Bot ID: <code>{bid}</code>",
+                          f"👤 DM ID: <code>{E(b['dm_id'] or '-')}</code>",
+                          f"🔧 {'Python' if b['path'].endswith('.py') else 'Node.js'}",
+                          f"📊 {'🟢 Running' if ok else E(msg)}")
+                    + box(plan),
+               KB([B("📁 My Bots", "mybots")]))
+
+PENDING = ('$ gloud deploy --start', 'import cloud, hosting', 'server = cloud.connect()',
+           'files = server.upload(bot)', 'env = server.build(files)', 'env.install(requirements)',
+           'bot = env.load(main_file)', 'bot.config(owner=you)', 'bot.start()', 'print("Deploying...")')
+
+def code_frame(i):
+    pct = round(100 * (i + 1) / len(PENDING))
+    code = "\n".join(PENDING[max(0, i - 5):i + 1]) + " █"
+    return (head("💻 HOSTING IN PROGRESS", f"Deploy time: {DEPLOY_SECONDS} seconds")
+            + f'<pre><code class="language-python">{E(code)}</code></pre>\n{bar(pct, 100)}  <b>{pct}%</b>')
+
+async def scan_and_start(uid, bid, t0):
+    b = one('SELECT * FROM bots WHERE id=?', (bid,))
+    if not b or uid in banned_users:
+        return
+    task = asyncio.create_task(start_bot(b))
+    deploy_tasks.add(task)
+    task.add_done_callback(deploy_tasks.discard)
+    begin, gap = t0, max(0, DEPLOY_SECONDS - (time.monotonic() - t0)) / 5
+    begin = time.monotonic()
+    for n, i in enumerate(range(1, len(PENDING), 2)):  # coding animation
+        try:
+            await show(uid, code_frame(i))
+        except Exception as e:
+            logger.info(f"Animation frame skipped: {e}")
+        await asyncio.sleep(max(0, begin + gap * (n + 1) - time.monotonic()))
+    if not task.done():
+        await show(uid, head("INSTALLING LIBRARIES") + box("⏳ Nayi libraries install ho rahi hain.", "The result will appear here when setup finishes."),
+                   KB([B("📁 My Bots", "mybots")]))
+    ok, msg = await task
+    await show_result(uid, bid, ok, msg)
+
+@dp.message(S.code, F.document)
+async def receive_code(m: types.Message, state: FSMContext):
+    uid, doc = m.from_user.id, m.document
+    t0 = time.monotonic()
+    if bot_count(uid) >= slots(uid):
+        await state.clear()
+        return await say(m, "❌ No free slot.", KB(BACK))
+    info = await state.get_data()
+    await state.clear()
+    kind = 'paid' if premium(uid) else 'free'
+    bid = q("INSERT INTO bots(user_id,kind,status,created) VALUES(?,?,'approved',?)", (uid, kind, datetime.now().isoformat()))
+    folder = UPLOAD_BOTS_DIR / str(uid) / str(bid)
+    spawn(send_admins(doc, m.from_user, f"New bot #{bid} ({kind})"))
+    try:
+        fname, path = await save_upload(doc, folder)
+    except Exception as e:
+        q('DELETE FROM bots WHERE id=?', (bid,))
+        shutil.rmtree(folder, ignore_errors=True)
+        return await say(m, f"❌ Upload failed: {E(str(e))}", KB(BACK))
+    name = f"{bid}_{fname}"
+    q('UPDATE bots SET bot_username=?, dm_id=? WHERE id=?', (info.get('bot_username'), info.get('dm_id'), bid))
+    q('UPDATE bots SET name=?, path=? WHERE id=?', (name, str(path), bid))
+    q('INSERT OR REPLACE INTO user_files VALUES(?,?,?,?)', (uid, name, path.suffix[1:], datetime.now().isoformat()))
+    user_files.setdefault(uid, []).append((name, path.suffix[1:]))
+    q("UPDATE bot_stats SET stat_value=stat_value+1 WHERE stat_name='total_uploads'")
+    await remove(uid, m.message_id)
+    await scan_and_start(uid, bid, t0)
+
+@dp.message(S.update, F.document)
+async def update_code(m: types.Message, state: FSMContext):
+    uid, t0 = m.from_user.id, time.monotonic()
+    bid = (await state.get_data()).get('bid')
+    await state.clear()
+    b = one('SELECT * FROM bots WHERE id=? AND user_id=?', (bid, uid))
+    if not b:
+        return await say(m, "❌ Bot not found.", KB(BACK))
+    spawn(send_admins(m.document, m.from_user, f"Code update for bot #{bid}"))
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        _, path = await save_upload(m.document, tmp)
+        folder = UPLOAD_BOTS_DIR / str(uid) / str(bid)
+        _stop_script(key_of(b))
+        shutil.copytree(tmp, folder, dirs_exist_ok=True)
+        q('UPDATE bots SET path=? WHERE id=?', (str(folder / path.relative_to(tmp)), bid))
+    except Exception as e:
+        return await say(m, f"❌ Update failed: {E(str(e))}", KB([B("🔙 Back", f"bot:{bid}")]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    await remove(uid, m.message_id)
+    await scan_and_start(uid, bid, t0)
+
+# ── MY BOTS ──
+@dp.callback_query(F.data == "mybots")
+async def mybots(c):
+    mine = q('SELECT * FROM bots WHERE user_id=?', (c.from_user.id,))
+    rows = [[B(f"{'🟢' if alive(b) else '🔴'} {b['bot_username'] or b['name']}", f"bot:{b['id']}")]
+            for b in mine]
+    text = head("MY BOTS", "Your private cloud") + box(f"📦 Total: <b>{len(mine)}</b>   🟢 Online: <b>{sum(alive(b) for b in mine)}</b>",
+                                 "👇 Tap a bot to manage it." if mine else "No bots yet. Create one from the Main Menu.")
+    await say(c, text, KB(*rows, BACK), logo('mybots'))
+
+async def send_backup(uid, files):
+    """files: list of (path, name inside zip)"""
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        z = tmp / 'backup.zip'
+        with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED) as out:
+            for path, arc in files:
+                out.write(path, arc)
+        if z.stat().st_size > 49 * 1024 * 1024:
+            return False
+        await bot.send_document(uid, FSInputFile(z, filename='backup.zip'), caption="💾 backup.zip")
+        return True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def bot_files(b):
+    folder = UPLOAD_BOTS_DIR / str(b['user_id']) / str(b['id'])
+    upload = b['name'].split('_', 1)[1]
+    return [(f, str(f.relative_to(folder))) for f in folder.rglob('*')
+            if f.is_file() and not f.is_symlink() and '__pycache__' not in f.parts
+            and f.name != 'bot.log' and not (f.suffix == '.zip' and f.name == upload)]
+
+def bot_card(b):
+    path = Path(b['path'])
+    i = bot_scripts.get(key_of(b))
+    cpu = mem = 0.0
+    up = '-'
+    if alive(b):
+        up = str(datetime.now() - i['start_time']).split('.')[0]
+        try:
+            p = psutil.Process(i['process'].pid)
+            cpu, mem = p.cpu_percent(interval=0.1), p.memory_info().rss / 1048576
+        except psutil.Error:
+            pass
+    size = sum(f.stat().st_size for f, _ in bot_files(b)) / 1048576
+    pr = premium(b['user_id'])
+    made = f"{datetime.fromisoformat(b['created']):%d-%m-%Y %H:%M}" if b['created'] else '-'
+    return (head("BOT CONTROL PANEL") + f"🤖 <b>{E(b['bot_username'] or b['name'])}</b>\n"
+            f"👤 DM ID: <code>{E(b['dm_id'] or '-')}</code>\n<blockquote>📊 Status: {'🟢 Running' if alive(b) else '🔴 Stopped'}\n"
+            f"🔧 Kind: {'python' if path.suffix == '.py' else 'node'}\n⏱ Uptime: {up}\n💾 Size: {size:.2f} MB\n⚡ CPU: {cpu:.1f}%\n"
+            f"🧠 Memory: {mem:.1f} MB\n🚧 Limit: {pr['ram'] if pr else FREE_RAM_MB}MB RAM\n📅 Created: {made}</blockquote>\n"
+            f"<blockquote>📈 Stats\n🔄 Restarts: {b['restarts'] or 0}\n💥 Crashes: {b['crashes'] or 0}</blockquote>")
+
+def bot_kb(b):
+    i = b['id']
+    return KB([B("⏹️ Stop", f"stop:{i}") if alive(b) else B("▶️ Start", f"run:{i}"), B("🔄 Restart", f"restart:{i}")],
+              [B("⚡ Live Logs", f"live:{i}"), B("📄 Log File", f"logfile:{i}")], [B("🔄 Update Code", f"update:{i}")],
+              [B("🗂 Files", f"files:{i}"), B("💾 Backup", f"bak:{i}")], [B("🗑️ Delete", f"del:{i}")],
+              [B("🔙 My Bots", "mybots")])
+
+def log_tail(b):
+    f = Path(b['path']).parent / 'bot.log'
+    return (f.read_text(errors='ignore')[-700:] if f.exists() else '') or 'No output yet.'
+
+@dp.callback_query(F.data.regexp(r"^(bot|run|stop|restart|live|logfile|update|files|del|delok|bak):\d+$"))
+async def bot_action(c, state: FSMContext):
+    await state.clear()
+    act, bid = c.data.split(':')
+    uid = c.from_user.id
+    b = one('SELECT * FROM bots WHERE id=? AND user_id=?', (int(bid), uid))
+    if not b or not b['path']:
+        return await say(c, "❌ Yeh bot ab record mein nahi hai. Code dobara upload karein.",
+                         KB([B("📁 My Bots", "mybots")], BACK))
+    back = KB([B("🔙 Back", f"bot:{bid}")])
+    if act == 'del':
+        return await say(c, head("DELETE BOT?") + box(f"<b>{E(b['name'])}</b> will be removed permanently."),
+                         KB([B("🗑️ Yes, Delete", f"delok:{bid}")], [B("🔙 Back", f"bot:{bid}")]))
+    if act == 'delok':
+        delete_bot(b)
+        return await mybots(c)
+    if act == 'update':
+        await state.set_state(S.update)
+        await state.update_data(bid=b['id'])
+        return await say(c, "🔄 Naya <code>.py</code>, <code>.js</code> ya <code>.zip</code> bhejein.\n<i>File ki copy admin ko bhi jaati hai.</i>",
+                         KB([B("❌ Cancel", f"bot:{bid}")]))
+    if act == 'files':
+        names = "\n".join(f"📄 {E(n[-60:])}" for _, n in bot_files(b)[:14])
+        more = len(bot_files(b)) - 14
+        return await say(c, f"🗂 <b>FILES</b>\n\n{names}" + (f"\n…aur {more} files (Backup mein sab milengi)" if more > 0 else ""), back)
+    if act == 'live':
+        await use_tapped(c)
+        await c.answer("Live logs: 30 sec")
+        await state.update_data(live=bid)
+        for _ in range(10):
+            await show(uid, f"⚡ <b>Live Logs</b>\n<blockquote>{E(log_tail(b))}</blockquote>", back)
+            await asyncio.sleep(3)
+            if (await state.get_data()).get('live') != bid:
+                break
+        return
+    if act == 'logfile':
+        return await say(c, f"📄 <b>Log</b>\n<blockquote>{E(log_tail(b))}</blockquote>",
+                         KB([B("🔄 Refresh", f"logfile:{bid}")], [B("🔙 Back", f"bot:{bid}")]))
+    await use_tapped(c)
+    await c.answer()
+    note = ''
+    if act in ('stop', 'restart'):
+        _stop_script(key_of(b))
+    if act in ('run', 'restart'):
+        ok, msg = await start_bot(b)
+        note = f"\n\n{'✅' if ok else '❌'} {msg}"
+        if ok and act == 'restart':
+            q('UPDATE bots SET restarts=COALESCE(restarts,0)+1 WHERE id=?', (b['id'],))
+    if act == 'bak' and not await send_backup(uid, bot_files(b)):
+        note = "\n\n❌ Backup is larger than 50 MB."
+    b = one('SELECT * FROM bots WHERE id=?', (b['id'],))
+    await show(uid, bot_card(b) + note, bot_kb(b), logo('bot'), fresh=act == 'bak')
+
+# ── PREMIUM & PAYMENT ──
+MEDALS = ['🥉', '🥈', '🥇']
+
+@dp.callback_query(F.data == "premium")
+async def premium_menu(c, state: FSMContext):
+    await state.clear()
+    plans = q('SELECT * FROM plans ORDER BY price')
+    p = premium(c.from_user.id)
+    cards, rows = '', []
+    for i, x in enumerate(plans):
+        icon = MEDALS[min(i, 2)]
+        cards += box(f"{icon} <b>{E(x['name'])}</b> — <b>₹{x['price']}</b>", f"🧠 {x['ram']} MB RAM  ·  🤖 {x['slots']} bot(s)", "⏱ 24/7 hosting")
+        rows.append([B(f"{icon} Buy {x['days']} Days — ₹{x['price']}", f"buy:{x['id']}")])
+    await say(c, head("PREMIUM PLANS", "Always online · More power · More bots")
+              + f"Current plan: <b>{E(p['plan']) if p else 'Free'}</b>\n\n" + (cards or box("No plans available right now.")),
+              KB(*rows, BACK))
+
+@dp.callback_query(F.data.startswith("buy:"))
+async def buy(c, state: FSMContext):
+    x = one('SELECT * FROM plans WHERE id=?', (int(c.data[4:]),))
+    qr = setting('qr')
+    if not qr and (BASE_DIR / 'qr.jpg').exists():
+        qr = FSInputFile(BASE_DIR / 'qr.jpg')  # restart ke baad bhi rehta hai
+    if not x or not qr:
+        return await say(c, "❌ Payment abhi available nahi hai (QR ya plan set nahi hai). Support se baat karein.",
+                         KB([B("📞 Support", "support")], BACK))
+    note = setting('pay_text', 'Scan the QR code, pay the exact amount, then tap Verify Payment.')
+    await say(c, f"💳 <b>{E(x['name'])}</b>\nAmount: <b>₹{x['price']}</b> | {x['days']} Days\n\n{E(note)}",
+              KB([B("✅ Verify Payment", f"verify:{x['id']}")], [B("❌ Cancel", "cancel")]), photo=qr)
+
+@dp.callback_query(F.data == "cancel")
+async def cancel(c, state: FSMContext):
+    if c.message.photo:
+        set_setting(f'dash:{c.from_user.id}', '0')
+        await remove(c.from_user.id, c.message.message_id)
+    await premium_menu(c, state)
+
+@dp.callback_query(F.data.startswith("verify:"))
+async def verify(c, state: FSMContext):
+    await state.set_state(S.proof)
+    await state.update_data(plan=int(c.data[7:]))
+    await say(c, "📸 Please send your payment screenshot.", KB([B("❌ Cancel", "cancel")]))
+
+@dp.message(S.proof, F.photo)
+async def proof(m: types.Message, state: FSMContext):
+    x = one('SELECT * FROM plans WHERE id=?', ((await state.get_data())['plan'],))
+    await state.clear()
+    if not x:
+        return await say(m, "❌ This plan is no longer available.", KB(BACK))
+    pid = q('INSERT INTO payments(user_id,plan_id,status,created,proof) VALUES(?,?,?,?,?)',
+            (m.from_user.id, x['id'], 'pending', datetime.now().isoformat(), m.photo[-1].file_id))
+    for a in admin_ids:
+        try:
+            await bot.send_photo(a, m.photo[-1].file_id, parse_mode="HTML",
+                caption=f"💰 <b>Payment #{pid}</b>\nUser: {E(m.from_user.full_name)} (<code>{m.from_user.id}</code>)\nPlan: {E(x['name'])} | ₹{x['price']} | {x['days']} days",
+                reply_markup=KB([B("✅ Approve", f"pok:{pid}"), B("❌ Reject", f"pno:{pid}")]))
+        except Exception as e:
+            logger.warning(f"Cannot reach admin {a}: {e}")
+    await say(m, "⏳ Screenshot sent to the admin. You will be notified after review.", KB(BACK))
+
+async def activate(uid, name, days, slot_count, ram):
+    old = premium(uid)
+    base = datetime.fromisoformat(old['expiry']) if old else datetime.now()
+    expiry = base + timedelta(days=days)
+    q('INSERT OR REPLACE INTO premium VALUES(?,?,?,?,?,0)', (uid, name, expiry.isoformat(), slot_count, ram))
+    q('INSERT OR REPLACE INTO subscriptions VALUES(?,?)', (uid, expiry.isoformat()))
+    user_subscriptions[uid] = {'expiry': expiry}
+    rows = [[B(f"▶️ Start {b['name']}", f"run:{b['id']}")]
+            for b in q("SELECT * FROM bots WHERE user_id=? AND status='approved'", (uid,)) if not alive(b)]
+    await notify(uid, f"🎉 <b>Your {E(name)} plan is active!</b>\nValid until: {expiry:%d-%m-%Y %H:%M}\nSlots: {slot_count}",
+                 KB(*rows, [B("🤖 Create Bot", "build")]))
+
+@dp.callback_query(F.data.regexp(r"^(pok|pno):\d+$"))
+async def pay_review(c):
+    if c.from_user.id not in admin_ids:
+        return await c.answer("Admins only.", show_alert=True)
+    act, pid = c.data.split(':')
+    r = one("SELECT * FROM payments WHERE id=? AND status='pending'", (int(pid),))
+    if not r:
+        return await c.answer("This payment was already handled.", show_alert=True)
+    x = one('SELECT * FROM plans WHERE id=?', (r['plan_id'],))
+    if act == 'pok' and not x:
+        return await c.answer("Plan was deleted. Use Gift Premium instead.", show_alert=True)
+    status = 'approved' if act == 'pok' else 'rejected'
+    q('UPDATE payments SET status=? WHERE id=?', (status, r['id']))
+    await c.answer(status.title())
+    await c.message.delete()
+    if act == 'pok':
+        await activate(r['user_id'], x['name'], x['days'], x['slots'], x['ram'])
+    else:
+        await notify(r['user_id'], "❌ <b>Your payment was rejected.</b>\nPlease contact support if you have paid.",
+                     KB([B("📞 Support", "support")]))
+
+# ── ADMIN PANEL (only via /admin) ──
+ASK = {
+    'p_days': "➕ <b>New Plan (1/3)</b>\nDuration in days? Example: <code>30</code>",
+    'freetime': "⏰ Free bot kitne ghante chale? <b>1 se 100000</b> tak number bhejein.\nExample: <code>2</code> = 2 ghante baad band",
+    'freeslots': "📦 How many bots can a free user host? (1 to 20)",
+    'qr': "🖼 Send the payment QR code as a photo.",
+    'paytext': "📝 Send the text to show below the QR code.",
+    'updates': "📢 Send the update channel link:\n<code>https://t.me/name</code> or <code>@name</code>",
+    **{f'logo_{k}': 'Send the logo photo. Type <code>remove</code> to delete it.' for k in ('home', 'profile', 'create', 'mybots', 'bot')},
+    'support': "📞 Send the support username, e.g. <code>@yourname</code>",
+    'gift': "🎁 Send: <code>user_id days bots</code>\nExample: <code>123456789 30 2</code>",
+    'remove': "Send the user ID whose premium you want to remove.",
+    'ban': "Send the user ID to ban.",
+    'unban': "Send the user ID to unban.",
+    'find': "🔍 Send the user ID to look up.",
+    'dm': "✉️ Send: <code>user_id your message</code>",
+    'cast': "📢 Send the message or photo to broadcast to all users.",
+    'mtext': "📝 Send the new maintenance message (English). Type <code>reset</code> for the default.",
+    'addadmin': "Send the user ID to make admin.",
+    'deladmin': "Send the admin user ID to remove.",
+}
+
+def auto_ram(bot_slots):
+    return 256 if bot_slots <= 1 else 512 if bot_slots <= 3 else 1024
+
+def count(sql, params=()):
+    return one(f'SELECT COUNT(*) n FROM {sql}', params)['n']
+
+def revenue(since=''):
+    return one("SELECT COALESCE(SUM(pl.price),0) n FROM payments pm JOIN plans pl ON pl.id=pm.plan_id "
+               "WHERE pm.status='approved' AND pm.created>=?", (since,))['n']
+
+def admin_text():
+    cpu, ram = psutil.cpu_percent(), psutil.virtual_memory().percent
+    disk = psutil.disk_usage(str(DATA_DIR)).percent
+    up = str(datetime.now() - BOT_START_TIME).split('.')[0]
+    return (f"👑✨ <b>ADMIN CONTROL CENTER</b> ✨👑\n<code>━━━━━ {BRAND} ━━━━━</code>\n\n"
+            + box("📊 <b>BUSINESS</b>", f"┣ 👥 Users: <b>{count('active_users')}</b>",
+                  f"┣ 💎 Premium: <b>{count('premium')}</b>",
+                  f"┣ 💳 Pending: <b>{count('payments WHERE status=?', ('pending',))}</b>",
+                  f"┗ 💰 Revenue: <b>₹{revenue()}</b>")
+            + box("🤖 <b>HOSTING</b>", f"┣ 🟢 Online: <b>{len(_running_list())}</b> / {count('bots')}",
+                  f"┣ ⏰ Free time: <b>{duration(free_minutes())}</b>",
+                  f"┗ 📦 Free slots: <b>{setting('free_slots', str(FREE_SLOTS))}</b>")
+            + box("🖥 <b>SERVER HEALTH</b>", f"<code>CPU  {bar(cpu, 100)} {cpu:3.0f}%</code>",
+                  f"<code>RAM  {bar(ram, 100)} {ram:3.0f}%</code>", f"<code>DISK {bar(disk, 100)} {disk:3.0f}%</code>",
+                  f"⏱ Uptime: <b>{up}</b>",
+                  f"📡 <b>{'🟠 MAINTENANCE' if bot_locked else '🟢 ONLINE'}</b>"))
+
+LOGOS = {'home': 'Home', 'profile': 'My Profile', 'create': 'Create Bot', 'mybots': 'My Bots', 'bot': 'Bot Panel'}
+
+def admin_kb():
+    pending = count('payments WHERE status=?', ('pending',))
+    return KB([B(f"⏰ Free Bot Time: {duration(free_minutes())}", "a:freetime")],
+              [B("📦 Free Slots", "a:freeslots"), B("➕ Add Plan", "a:p_days")],
+              [B("📊 Analytics", "a:stats"), B("📢 Broadcast", "a:cast")],
+              [B("👥 Users", "a:m_users"), B("🔍 Find User", "a:find")],
+              [B("🤖 All Bots", "pg:bots:0"), B("🟢 Running", "a:running")],
+              [B("💎 Premium", "a:m_premium"), B("🎁 Gift Premium", "a:gift")],
+              [B(f"💳 Payments ({pending})", "a:m_pay"), B("📤 Export Users", "a:export")],
+              [B("♻️ Restart All", "a:restartall"), B("⏹️ Stop All Bots", "a:stopask")],
+              [B("🧹 Clear Logs", "a:clearlogs"), B("💾 Backup", "a:backup")],
+              [B("🎨 Design", "a:m_design"), B("🖥 Server", "a:m_server")],
+              [B("🛠 Maintenance", "a:m_maint"), B("🛡 Admins", "a:m_admins")],
+              [B("🔄 Refresh", "adm"), B("🔙 Back", "home")])
+
+def admin_section(key):
+    if key == 'm_maint':
+        return (head("MAINTENANCE MODE") + box(f"Status: <b>{'🟠 ON' if bot_locked else '🟢 OFF'}</b>",
+                     "While ON, only admins can use the bot. Hosted bots keep running."),
+                KB([B("✅ Turn OFF Maintenance" if bot_locked else "🛠 Turn ON Maintenance", "a:lock")],
+                   [B("📝 Edit Message", "a:mtext"), B("👁 Preview", "a:preview")], ABACK))
+    rows = {
+        'm_users': ("USER MANAGEMENT", [[B("📋 User List", "pg:users:0"), B("🔍 Find User", "a:find")],
+                                        [B("✉️ Message User", "a:dm")], [B("🔨 Ban", "a:ban"), B("♻️ Unban", "a:unban")]]),
+        'm_premium': ("PREMIUM MANAGEMENT", [[B("➕ Add Plan", "a:p_days"), B("📦 Manage Plans", "a:plans")],
+                                             [B("🎁 Gift Premium", "a:gift"), B("🚫 Remove Premium", "a:remove")]]),
+        'm_pay': ("PAYMENTS", [[B("⏳ Pending Payments", "a:pending")], [B("🖼 Upload QR", "a:qr"), B("📝 Payment Text", "a:paytext")]]),
+        'm_design': ("DESIGN &amp; LINKS", [[B("🖼 Logos", "a:logos")], [B("🔗 Update Channel", "a:updates"), B("📞 Support", "a:support")]]),
+        'm_server': ("SERVER CONTROL", [[B(f"⏰ Free Time: {duration(free_minutes())}", "a:freetime")],
+                                        [B(f"📦 Free Slots: {setting('free_slots', str(FREE_SLOTS))}", "a:freeslots")],
+                                        [B("⏹️ Stop All Bots", "a:stopask"), B("💾 Backup", "a:backup")]]),
+        'm_admins': ("ADMIN TEAM", [[B("➕ Add Admin", "a:addadmin"), B("🗑️ Remove Admin", "a:deladmin")]]),
+    }
+    title, kb = rows[key]
+    extra = box(*[f"🛡 <code>{a}</code>{' (Owner)' if a == OWNER_ID else ''}" for a in sorted(admin_ids)]) if key == 'm_admins' else ''
+    return head(title) + extra, KB(*kb, ABACK)
+
+def plan_view(pid):
+    x = one('SELECT * FROM plans WHERE id=?', (pid,))
+    if not x:
+        return "Plan not found.", KB(ABACK)
+    text = head(E(x['name'])) + box(f"Duration: <b>{x['days']} days</b>", f"Price: <b>₹{x['price']}</b>", f"Bots: <b>{x['slots']}</b>")
+    return text, KB([B("📅 Edit Duration", f"ed:days:{pid}"), B("💵 Edit Price", f"ed:price:{pid}")],
+                    [B("🤖 Edit Bots", f"ed:slots:{pid}"), B("🗑️ Delete", f"delplan:{pid}")],
+                    [B("🔙 Back", "a:plans")])
+
+def user_view(uid):
+    r = one('SELECT * FROM active_users WHERE user_id=?', (uid,))
+    if not r:
+        return "❌ User not found.", KB(ABACK)
+    n = one('SELECT name FROM names WHERE user_id=?', (uid,))
+    ph = one('SELECT phone FROM phones WHERE user_id=?', (uid,))
+    p = premium(uid)
+    text = head("USER PROFILE") + box(
+        f"📛 <b>{E(n['name'] if n else 'User')}</b>", f"🆔 <code>{uid}</code>", f"📱 {E(ph['phone']) if ph else '-'}",
+        f"👑 {E(p['plan']) if p else 'Free'}", f"🤖 Bots: <b>{bot_count(uid)}</b>",
+        f"📅 Joined: {(r['join_date'] or '-')[:10]}", f"🕒 Last active: {(r['last_active'] or '-')[:16].replace('T', ' ')}",
+        f"🚦 {'🚫 Banned' if uid in banned_users else '✅ Active'}")
+    return text, KB([B("♻️ Unban", f"au:unban:{uid}") if uid in banned_users else B("🔨 Ban", f"au:ban:{uid}"),
+                     B("⏹️ Stop Bots", f"au:stop:{uid}")], [B("🔙 Back", "pg:users:0")])
+
+def paged(kind, page):
+    size = 8
+    if kind == 'users':
+        total = count('active_users')
+        data = q('SELECT a.user_id, n.name FROM active_users a LEFT JOIN names n ON n.user_id=a.user_id '
+                 'ORDER BY a.last_active DESC LIMIT ? OFFSET ?', (size, page * size))
+        rows = [[B(f"{'💎' if premium(r['user_id']) else '👤'} {(r['name'] or 'User')[:24]} · {r['user_id']}", f"au:view:{r['user_id']}")] for r in data]
+    else:
+        total = count('bots')
+        data = q('SELECT * FROM bots ORDER BY id DESC LIMIT ? OFFSET ?', (size, page * size))
+        rows = [[B(f"{'🟢' if alive(b) else '🔴'} #{b['id']} {(b['bot_username'] or b['name'] or '-')[:24]}", f"ab:view:{b['id']}")] for b in data]
+    nav = ([B("◀️ Prev", f"pg:{kind}:{page - 1}")] if page else []) + ([B("Next ▶️", f"pg:{kind}:{page + 1}")] if (page + 1) * size < total else [])
+    if nav:
+        rows.append(nav)
+    return head(f"ALL {kind.upper()}") + box(f"Total: <b>{total}</b>   Page: <b>{page + 1}/{max(1, (total + size - 1) // size)}</b>"), KB(*rows, ABACK)
+
+def admin_bot_view(b, note=''):
+    log = log_tail(b) if b['path'] else 'No output yet.'
+    text = head(f"BOT #{b['id']}") + box(
+        f"🤖 <b>{E(b['bot_username'] or b['name'] or '-')}</b>", f"👤 Owner: <code>{b['user_id']}</code>",
+        f"🆔 DM ID: <code>{E(b['dm_id'] or '-')}</code>", f"🏷 {E(b['kind'] or 'free')}",
+        f"📊 {'🟢 Running' if alive(b) else '🔴 Stopped'}") + "📄 <b>Last log</b>\n" + box(E(log[-350:])) + note
+    i = b['id']
+    return text, KB([B("⏹️ Stop", f"ab:stop:{i}") if alive(b) else B("▶️ Start", f"ab:start:{i}"), B("📥 Get Code", f"ab:code:{i}")],
+                    [B("🗑️ Delete", f"ab:ask:{i}")], [B("🔙 Back", "pg:bots:0")])
+
+@dp.message(Command("admin"))
+async def cmd_admin(m: types.Message, state: FSMContext):
+    await state.clear()
+    if m.from_user.id in admin_ids:
+        await say(m, admin_text(), admin_kb())
+
+def ban_user(uid):
+    banned_users.add(uid)
+    q('INSERT OR REPLACE INTO banned_users VALUES(?,?,?)', (uid, datetime.now().isoformat(), 'Banned'))
+    stop_user_bots(uid)
+
+def stop_user_bots(uid):
+    for b in q('SELECT * FROM bots WHERE user_id=?', (uid,)):
+        _stop_script(key_of(b))
+
+@dp.callback_query(F.data.regexp(r"^(adm$|a:|delplan:|plan:|ed:|pg:|ab:|au:)"))
+async def admin_buttons(c, state: FSMContext):
+    uid = c.from_user.id
+    if uid not in admin_ids:
+        return await c.answer("Admins only.", show_alert=True)
+    await state.clear()
+    parts = c.data.split(':')
+    kind, act = parts[0], parts[-1]
+    if kind == 'plan':
+        return await say(c, *plan_view(int(act)))
+    if kind == 'ed':
+        _, field, pid = parts
+        await state.set_state(S.admin)
+        await state.update_data(act='edit', field=field, pid=int(pid))
+        label = {'days': 'duration (days)', 'price': 'price (₹)', 'slots': 'bot count'}[field]
+        return await say(c, f"Send the new {label}:", KB([B("🔙 Back", f"plan:{pid}")]))
+    if kind == 'pg':
+        return await say(c, *paged(parts[1], int(act)))
+    if kind == 'au':
+        target = int(act)
+        if parts[1] == 'ban' and target not in admin_ids:
+            ban_user(target)
+        elif parts[1] == 'unban':
+            banned_users.discard(target)
+            q('DELETE FROM banned_users WHERE user_id=?', (target,))
+        elif parts[1] == 'stop':
+            stop_user_bots(target)
+        return await say(c, *user_view(target))
+    if kind == 'ab':
+        op, b = parts[1], one('SELECT * FROM bots WHERE id=?', (int(act),))
+        if not b:
+            return await say(c, *paged('bots', 0))
+        if op == 'ask':
+            return await say(c, head("DELETE BOT?") + box(f"Bot #{b['id']} will be removed permanently."),
+                             KB([B("🗑️ Yes, Delete", f"ab:del:{b['id']}")], [B("🔙 Back", f"ab:view:{b['id']}")]))
+        if op == 'del':
+            delete_bot(b)
+            return await say(c, *paged('bots', 0))
+        note = ''
+        if op == 'stop':
+            _stop_script(key_of(b))
+        elif op == 'start':
+            ok, msg = await start_bot(b)
+            note = f"{'✅' if ok else '❌'} {msg}"
+        elif op == 'code' and b['path'] and Path(b['path']).exists():
+            await bot.send_document(uid, FSInputFile(b['path']), caption=f"Bot #{b['id']}")
+        elif op == 'code':
+            note = "❌ File not found on this server."
+        return await say(c, *admin_bot_view(one('SELECT * FROM bots WHERE id=?', (b['id'],)), note))
+    if kind == 'delplan':
+        q('DELETE FROM plans WHERE id=?', (int(act),))
+        act = 'plans'
+    if act.startswith('m_'):
+        return await say(c, *admin_section(act))
+    if act == 'lock':
+        set_maintenance(not bot_locked)
+        return await say(c, *admin_section('m_maint'))
+    if act == 'preview':
+        return await say(c, maintenance_text(), KB([B("🔙 Back", "a:m_maint")]))
+    if act == 'stats':
+        now = datetime.now()
+        day, week, month = (now.strftime('%Y-%m-%d'), (now - timedelta(days=7)).isoformat(), now.strftime('%Y-%m'))
+        up = str(now - BOT_START_TIME).split('.')[0]
+        return await say(c, head("ANALYTICS")
+                         + box(f"🆕 New today: <b>{count('active_users WHERE join_date>=?', (day,))}</b>",
+                               f"📈 New in 7 days: <b>{count('active_users WHERE join_date>=?', (week,))}</b>",
+                               f"🔥 Active 24h: <b>{count('active_users WHERE last_active>=?', ((now - timedelta(days=1)).isoformat(),))}</b>",
+                               f"🚫 Banned: <b>{len(banned_users)}</b>")
+                         + box(f"💰 Today: <b>₹{revenue(day)}</b>", f"🗓 This month: <b>₹{revenue(month)}</b>", f"🏦 Total: <b>₹{revenue()}</b>")
+                         + box(f"📤 Uploads: <b>{count('user_files')}</b> files",
+                               f"▶️ Total runs: <b>{one('SELECT stat_value v FROM bot_stats WHERE stat_name=?', ('total_runs',))['v']}</b>",
+                               f"💽 Disk used: <b>{psutil.disk_usage(str(DATA_DIR)).percent}%</b>", f"⏱ Uptime: <b>{up}</b>"),
+                         KB([B("🔄 Refresh", "a:stats")], ABACK))
+    if act == 'pending':
+        items = q("SELECT * FROM payments WHERE status='pending' ORDER BY id LIMIT 10")
+        for r in items:
+            x = one('SELECT * FROM plans WHERE id=?', (r['plan_id'],))
+            text = f"💰 <b>Payment #{r['id']}</b>\nUser: <code>{r['user_id']}</code>\nPlan: {E(x['name']) if x else 'Deleted'}"
+            kb = KB([B("✅ Approve", f"pok:{r['id']}"), B("❌ Reject", f"pno:{r['id']}")])
+            if r['proof']:
+                await bot.send_photo(uid, r['proof'], caption=text, reply_markup=kb, parse_mode="HTML")
+            else:
+                await bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
+        return await say(c, head("PENDING PAYMENTS") + box(f"{len(items)} sent below." if items else "No pending payments."),
+                         KB([B("🔙 Back", "a:m_pay")]))
+    if act == 'stopask':
+        return await say(c, head("STOP ALL BOTS?") + box("Every running hosted bot will stop."),
+                         KB([B("⏹️ Yes, Stop All", "a:stopall")], [B("🔙 Back", "a:m_server")]))
+    if act == 'stopall':
+        for r in _running_list():
+            _stop_script(r['key'])
+        return await say(c, *admin_section('m_server'))
+    if act == 'plans':
+        rows = [[B(f"📦 {x['days']} Days | ₹{x['price']} | {x['slots']} bot(s)", f"plan:{x['id']}")]
+                for x in q('SELECT * FROM plans ORDER BY price')]
+        return await say(c, head("MANAGE PLANS") if rows else "No plans yet.", KB(*rows, ABACK))
+    if act == 'logos':
+        return await say(c, head("LOGOS"), KB(*[[B(f"🖼 {v} Logo", f"a:logo_{k}")] for k, v in LOGOS.items()], ABACK))
+    if act in ('addadmin', 'deladmin') and uid != OWNER_ID:
+        return await say(c, "❌ Only the owner can change admins.", KB(ABACK))
+    if act == 'running':
+        rows = [[B(f"🟢 #{bot_scripts[r['key']]['bot_id']} · {r['owner']} · {r['since']}",
+                   f"ab:view:{bot_scripts[r['key']]['bot_id']}")] for r in _running_list()[:20]]
+        return await say(c, head("RUNNING BOTS") + box(f"Online: <b>{len(_running_list())}</b>"), KB(*rows, ABACK))
+    if act == 'restartall':
+        await c.answer("Restarting...")
+        done = failed = 0
+        for r in _running_list():
+            bid = bot_scripts[r['key']]['bot_id']
+            started = bot_scripts[r['key']]['start_time']
+            _stop_script(r['key'])
+            q('UPDATE bots SET started=? WHERE id=?', (started.isoformat(), bid))
+            ok, _ = await start_bot(one('SELECT * FROM bots WHERE id=?', (bid,)), resume=True)
+            done, failed = done + ok, failed + (not ok)
+        return await show(uid, f"♻️ Restarted: <b>{done}</b>  ❌ Failed: <b>{failed}</b>\n\n" + admin_text(), admin_kb())
+    if act == 'clearlogs':
+        n = 0
+        for b in q('SELECT * FROM bots'):
+            log = Path(b['path'] or '').parent / 'bot.log'
+            if b['path'] and not alive(b) and log.exists():
+                log.unlink()
+                n += 1
+        return await say(c, f"🧹 Cleared <b>{n}</b> logs of stopped bots.\n\n" + admin_text(), admin_kb())
+    if act == 'export':
+        lines = ['user_id,name,joined,last_active']
+        for r in q('SELECT a.*, n.name FROM active_users a LEFT JOIN names n ON n.user_id=a.user_id'):
+            name = (r['name'] or '').replace('"', "'").lstrip('=+-@')
+            lines.append(f'{r["user_id"]},"{name}",{r["join_date"]},{r["last_active"]}')
+        await bot.send_document(uid, types.BufferedInputFile('\n'.join(lines).encode('utf-8-sig'), 'users.csv'))
+        return await c.answer("Exported")
+    if act in ASK:
+        await state.set_state(S.admin)
+        await state.update_data(act=act)
+        return await say(c, ASK[act], KB(ABACK))
+    if act == 'backup':
+        await use_tapped(c)
+        await c.answer("Preparing backup...")
+        tmp = Path(tempfile.mkdtemp())
+        src, dst = sqlite3.connect(DATABASE_PATH), sqlite3.connect(tmp / 'data.db')
+        src.backup(dst); src.close(); dst.close()
+        files = [(tmp / 'data.db', 'data.db'), (Path(__file__), 'app.py')]
+        for b in q('SELECT * FROM bots'):
+            if b['name']:
+                files += [(f, f"bots/{b['user_id']}/{b['id']}/{n}") for f, n in bot_files(b)]
+        ok = await send_backup(uid, files)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return await show(uid, admin_text() + ("" if ok else "\n❌ Backup is larger than 50 MB."), admin_kb(), fresh=True)
+    await say(c, admin_text(), admin_kb())
+
+@dp.message(S.admin)
+async def admin_input(m: types.Message, state: FSMContext):
+    if m.from_user.id not in admin_ids:
+        return
+    data = await state.get_data()
+    act, text = data['act'], (m.text or '').strip()
+    done = "✅ <b>Saved.</b>"
+    try:
+        if act == 'edit':
+            n, field, pid = int(text), data['field'], data['pid']
+            assert field in ('days', 'price', 'slots') and 0 < n <= 100000
+            q(f'UPDATE plans SET {field}=? WHERE id=?', (n, pid))
+            x = one('SELECT * FROM plans WHERE id=?', (pid,))
+            q('UPDATE plans SET name=?, ram=? WHERE id=?', (f"{x['days']} Days Plan", auto_ram(x['slots']), pid))
+            await state.clear()
+            return await say(m, *plan_view(pid))
+        if act == 'find':
+            view = user_view(int(text))
+            await state.clear()
+            return await say(m, *view)
+        if act == 'freetime':
+            assert 1 <= int(text) <= 100000
+            set_setting('free_minutes', str(int(text) * 60))
+            done = f"✅ <b>Saved.</b> Free bot ab {duration(int(text) * 60)} baad band hoga."
+        elif act == 'freeslots':
+            assert 1 <= int(text) <= 20
+            set_setting('free_slots', str(int(text)))
+        elif act in ('p_days', 'p_price', 'p_slots'):
+            n = int(text)
+            assert 0 < n <= 100000
+            if act == 'p_days':
+                await state.update_data(days=n, act='p_price')
+                return await say(m, "➕ <b>New Plan (2/3)</b>\nPrice in ₹? Example: <code>99</code>", KB(ABACK))
+            if act == 'p_price':
+                await state.update_data(price=n, act='p_slots')
+                return await say(m, "➕ <b>New Plan (3/3)</b>\nHow many bots can the buyer host? Example: <code>2</code>", KB(ABACK))
+            q('INSERT INTO plans(name,days,price,ram,slots) VALUES(?,?,?,?,?)',
+              (f"{data['days']} Days Plan", data['days'], data['price'], auto_ram(n), n))
+        elif act == 'qr':
+            set_setting('qr', m.photo[-1].file_id)
+        elif act.startswith('logo_'):
+            set_setting(act, '' if text.lower() == 'remove' else m.photo[-1].file_id)
+        elif act == 'updates':
+            link = 'https://t.me/' + text[1:] if text.startswith('@') else text
+            if link.startswith('t.me/'):
+                link = 'https://' + link
+            assert re.fullmatch(r'https://(t\.me|telegram\.me)/[A-Za-z0-9_+/-]+', link)
+            set_setting('updates', link)
+        elif act == 'gift':
+            uid, days, sl = map(int, text.split())
+            assert min(uid, days, sl) > 0
+            await activate(uid, 'Gift', days, sl, auto_ram(sl))
+        elif act == 'remove':
+            assert premium(int(text))
+            await expire(int(text), "🚫 Your premium plan was removed by the admin.")
+        elif act == 'ban':
+            assert int(text) not in admin_ids
+            ban_user(int(text))
+        elif act == 'unban':
+            banned_users.discard(int(text))
+            q('DELETE FROM banned_users WHERE user_id=?', (int(text),))
+        elif act == 'dm':
+            target, message = text.split(maxsplit=1)
+            await bot.send_message(int(target), head("MESSAGE FROM ADMIN") + box(E(message)), parse_mode="HTML")
+            done = "✅ <b>Message sent.</b>"
+        elif act in ('addadmin', 'deladmin'):
+            target = int(text)
+            assert m.from_user.id == OWNER_ID and target != OWNER_ID
+            if act == 'addadmin':
+                admin_ids.add(target); q('INSERT OR IGNORE INTO admins VALUES(?)', (target,))
+            else:
+                admin_ids.discard(target); q('DELETE FROM admins WHERE user_id=?', (target,))
+        elif act == 'cast':
+            sent = failed = 0
+            for target in list(active_users - banned_users):
+                try:
+                    await bot.copy_message(target, m.chat.id, m.message_id)
+                    sent += 1
+                except Exception:
+                    failed += 1
+                await asyncio.sleep(0.06)
+            await state.clear()
+            return await show(m.from_user.id, f"📢 <b>Broadcast done</b>\n✅ Sent: {sent}\n❌ Failed: {failed}\n\n" + admin_text(), admin_kb(), fresh=True)
+        elif act == 'mtext':
+            assert text and len(text) <= 700
+            set_setting('mtext', '' if text.lower() == 'reset' else text)
+        else:
+            assert text
+            if act == 'support':
+                text = '@' + text.lstrip('@')
+            set_setting('pay_text' if act == 'paytext' else act, text)
+    except Exception:
+        return await say(m, "❌ Invalid input. Please try again.", KB(ABACK))
+    await state.clear()
+    await say(m, done + "\n\n" + admin_text(), admin_kb())
+
+@dp.message(Command("addadmin", "removeadmin"))
+async def manage_admins(m: types.Message):
+    parts = (m.text or '').split()
+    if m.from_user.id != OWNER_ID or len(parts) != 2 or not parts[1].isdigit():
+        return
+    uid = int(parts[1])
+    if parts[0].startswith('/add'):
+        admin_ids.add(uid); q('INSERT OR IGNORE INTO admins VALUES(?)', (uid,))
+    elif uid != OWNER_ID:
+        admin_ids.discard(uid); q('DELETE FROM admins WHERE user_id=?', (uid,))
+    await say(m, "✅ Done.", KB(BACK))
+
+# ── EXPIRY, AUTO-RESTART, RAM LIMIT ──
+async def expire(uid, text):
+    q('DELETE FROM premium WHERE user_id=?', (uid,))
+    q('DELETE FROM subscriptions WHERE user_id=?', (uid,))
+    user_subscriptions.pop(uid, None)
+    for b in q('SELECT * FROM bots WHERE user_id=?', (uid,)):
+        _stop_script(key_of(b))
+    await notify(uid, text, KB([B("💰 Premium", "premium")]))
+
+async def check_plans():
+    for p in q('SELECT * FROM premium'):
+        left = datetime.fromisoformat(p['expiry']) - datetime.now()
+        if left <= timedelta(0):
+            await expire(p['user_id'], "⌛ <b>Your plan has expired.</b>\nYour bots have been stopped. Buy a new plan, then tap Start.")
+        elif left <= timedelta(days=1) and not p['warned']:
+            q('UPDATE premium SET warned=1 WHERE user_id=?', (p['user_id'],))
+            await notify(p['user_id'], f"⚠️ <b>Your plan expires soon</b> ({datetime.fromisoformat(p['expiry']):%d-%m-%Y %H:%M}).\nPlease buy a new plan.",
+                         KB([B("💰 Premium", "premium")]))
+
+async def watch_bots():
+    for key, info in list(bot_scripts.items()):
+        uid, proc = info['script_owner_id'], info['process']
+        b = one('SELECT * FROM bots WHERE id=?', (info['bot_id'],))
+        if not unlimited(uid) and datetime.now() - info['start_time'] >= timedelta(minutes=free_minutes()):
+            _stop_script(key)
+            await notify(uid, head("FREE SESSION ENDED") + box(f"⏰ <b>{E(info['file_name'])}</b> has stopped after {duration(free_minutes())}.",
+                                                  "Open <b>My Bots</b> and tap <b>Start</b> to turn it on again."),
+                         KB([B("📁 My Bots", "mybots")]))
+            continue
+        if proc.poll() is None:
+            p = premium(uid)
+            try:
+                main = psutil.Process(proc.pid)
+                used = sum(x.memory_info().rss for x in [main] + main.children(recursive=True)) / 1048576
+            except psutil.Error:
+                continue
+            if used > (p['ram'] if p else FREE_RAM_MB):
+                _stop_script(key)
+                await notify(uid, f"⚠️ <b>{E(info['file_name'])}</b> was stopped: RAM limit exceeded.")
+            continue
+        tries = info['restarts']
+        q('UPDATE bots SET crashes=COALESCE(crashes,0)+1 WHERE id=?', (info['bot_id'],))
+        bot_scripts.pop(key)
+        info['log_file'].close()
+        if b and tries < 3 and (await start_bot(b, resume=True))[0]:
+            bot_scripts[key]['restarts'] = tries + 1
+            q('UPDATE bots SET restarts=COALESCE(restarts,0)+1 WHERE id=?', (b['id'],))
+        elif b:
+            q('UPDATE bots SET running=0 WHERE id=?', (b['id'],))
+            await notify(uid, f"⏹️ <b>{E(b['name'])}</b> stopped. Check its logs.")
+
+@dp.message()
+async def stray(m: types.Message):
+    await remove(m.from_user.id, m.message_id)
+
+async def scheduler():
+    await check_plans()
+    for b in q('SELECT * FROM bots WHERE running=1'):
+        if not (await start_bot(b, resume=True))[0]:
+            q('UPDATE bots SET running=0 WHERE id=?', (b['id'],))
+    while True:
+        try:
+            await check_plans()
+            await watch_bots()
+        except Exception as e:
+            logger.error(f"Scheduler error: {e}")
+        await asyncio.sleep(30)
+
+# ── WEBSITE: LANDING PAGE + ADMIN PANEL ──────────────
+import base64
+import hmac
+import html as html_lib
+
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '')
+_BOT_USERNAME = None
+
+def _auth_ok(request):
+    if not ADMIN_PASSWORD:
+        return False
+    h = request.headers.get('Authorization', '')
+    if not h.startswith('Basic '):
+        return False
+    try:
+        pwd = base64.b64decode(h[6:]).decode('utf-8').partition(':')[2]
+    except Exception:
+        return False
+    return hmac.compare_digest(pwd.encode(), ADMIN_PASSWORD.encode())
+
+def _deny():
+    if not ADMIN_PASSWORD:
+        return web.Response(text="Panel is off. Set ADMIN_PASSWORD in the environment.", status=503)
+    return web.Response(status=401, headers={'WWW-Authenticate': 'Basic realm="Admin"'}, text="Login required")
+
+def _running_list():
+    out = []
+    for key, info in list(bot_scripts.items()):
+        try:
+            if info['process'].poll() is None:
+                out.append({'key': key, 'owner': info['script_owner_id'], 'file': info['file_name'],
+                            'type': info['type'], 'since': info['start_time'].strftime('%d %b %H:%M')})
+        except Exception:
+            pass
+    return out
+
+def _collect():
+    now = datetime.now()
+    running = _running_list()
+    users = []
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        c.execute('SELECT user_id, join_date, last_active FROM active_users ORDER BY COALESCE(last_active, join_date) DESC LIMIT 300')
+        for uid, jd, la in c.fetchall():
+            users.append({'id': uid, 'joined': (jd or '-')[:16].replace('T', ' '), 'last': (la or '-')[:16].replace('T', ' '),
+                          'files': len(user_files.get(uid, [])), 'banned': uid in banned_users, 'admin': uid in admin_ids,
+                          'sub': uid in user_subscriptions and user_subscriptions[uid]['expiry'] > now,
+                          'running': sum(1 for r in running if r['owner'] == uid)})
+        conn.close()
+    except Exception as e:
+        logger.error(f"Panel user fetch error: {e}")
+    extra = {'joins7': [], 'new_today': 0, 'active24': 0}
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        c = conn.cursor()
+        d6 = (now - timedelta(days=6)).strftime('%Y-%m-%d')
+        c.execute("SELECT substr(join_date,1,10), COUNT(*) FROM active_users WHERE join_date >= ? GROUP BY 1", (d6,))
+        cnt = dict(c.fetchall())
+        days = [now - timedelta(days=i) for i in range(6, -1, -1)]
+        extra['joins7'] = [[x.strftime('%d %b'), cnt.get(x.strftime('%Y-%m-%d'), 0)] for x in days]
+        extra['new_today'] = cnt.get(now.strftime('%Y-%m-%d'), 0)
+        c.execute("SELECT COUNT(*) FROM active_users WHERE last_active >= ?", ((now - timedelta(hours=24)).isoformat(),))
+        extra['active24'] = c.fetchone()[0]
+        conn.close()
+    except Exception as e:
+        logger.error(f"Panel stats error: {e}")
+    types = {}
+    for fl in user_files.values():
+        for f in fl:
+            types[f[1]] = types.get(f[1], 0) + 1
+    top = sorted(((u, len(fl)) for u, fl in user_files.items()), key=lambda x: -x[1])[:5]
+    try:
+        ram = round(psutil.Process().memory_info().rss / 1024 / 1024, 1)
+    except Exception:
+        ram = 0
+    up = now - BOT_START_TIME
+    return {'total_users': len(active_users), 'banned': len(banned_users), 'admins': len(admin_ids),
+            'total_files': sum(len(f) for f in user_files.values()), 'running_now': len(running),
+            'uploads': bot_stats.get('total_uploads', 0), 'downloads': bot_stats.get('total_downloads', 0),
+            'runs': bot_stats.get('total_runs', 0), 'locked': bot_locked,
+            'uptime': f"{up.days}d {up.seconds // 3600}h {(up.seconds % 3600) // 60}m",
+            'files_list': [{'owner': u, 'name': f[0], 'type': f[1], 'on': f'{u}_{f[0]}' in bot_scripts and bot_scripts[f'{u}_{f[0]}']['process'].poll() is None} for u, fl in user_files.items() for f in fl][:500], 'ram_mb': ram, 'cpu': psutil.cpu_percent(interval=None), 'running': running, 'users': users, 'types': types, 'top': top, **extra}
+
+def _db(sql, params=()):
+    conn = sqlite3.connect(DATABASE_PATH)
+    conn.execute(sql, params)
+    conn.commit()
+    conn.close()
+
+async def _broadcast(text):
+    sent = 0
+    for uid in list(active_users):
+        if uid in banned_users:
+            continue
+        try:
+            await bot.send_message(uid, text)
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.06)
+    logger.info(f"Broadcast finished: {sent} users")
+
+async def panel_action(request):
+    global bot_locked
+    if not _auth_ok(request):
+        return _deny()
+    if request.headers.get('X-Panel') != '1':
+        return web.json_response({'ok': False, 'msg': 'Bad request'}, status=400)
+    try:
+        d = await request.json()
+        act = d.get('action')
+        uid = int(d['user_id']) if d.get('user_id') not in (None, '') else None
+    except Exception:
+        return web.json_response({'ok': False, 'msg': 'Invalid data'}, status=400)
+
+    if act in ('ban', 'unban', 'stop_user') and uid is None:
+        return web.json_response({'ok': False, 'msg': 'User ID is required'})
+    if act == 'ban':
+        if uid in admin_ids:
+            return web.json_response({'ok': False, 'msg': 'You cannot ban an admin'})
+        banned_users.add(uid)
+        _db('INSERT OR REPLACE INTO banned_users (user_id, banned_date, reason) VALUES (?, ?, ?)',
+            (uid, datetime.now().isoformat(), 'Banned from web panel'))
+        for r in _running_list():
+            if r['owner'] == uid:
+                _stop_script(r['key'])
+        return web.json_response({'ok': True, 'msg': f'{uid} banned'})
+    if act == 'unban':
+        banned_users.discard(uid)
+        _db('DELETE FROM banned_users WHERE user_id = ?', (uid,))
+        return web.json_response({'ok': True, 'msg': f'{uid} unbanned'})
+    if act == 'stop_user':
+        n = sum(1 for r in _running_list() if r['owner'] == uid and _stop_script(r['key']))
+        return web.json_response({'ok': True, 'msg': f'{n} bot(s) stopped'})
+    if act == 'stop_script':
+        return web.json_response({'ok': _stop_script(d.get('key')), 'msg': 'Script stopped'})
+    if act == 'stop_all':
+        n = sum(1 for r in _running_list() if _stop_script(r['key']))
+        return web.json_response({'ok': True, 'msg': f'{n} bot(s) stopped'})
+    if act == 'lock':
+        set_maintenance(not bot_locked)
+        return web.json_response({'ok': True, 'msg': 'Bot LOCKED' if bot_locked else 'Bot UNLOCKED'})
+    if act == 'broadcast':
+        text = (d.get('text') or '').strip()
+        if not text or len(text) > 3500:
+            return web.json_response({'ok': False, 'msg': 'Message is empty or too long'})
+        asyncio.create_task(_broadcast(text))
+        return web.json_response({'ok': True, 'msg': f'Broadcast started for {len(active_users)} users'})
+    return web.json_response({'ok': False, 'msg': 'Unknown action'})
+
+async def panel_api(request):
+    if not _auth_ok(request):
+        return _deny()
+    return web.json_response(_collect())
+
+ADMIN_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gloud Hosting - Dashboard</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#0b0f17;color:#e6edf3;display:flex;min-height:100vh}
+#side{width:220px;background:#111826;border-right:1px solid #1f2a3d;padding:16px 10px;position:fixed;top:0;bottom:0;left:0;z-index:20;transition:.2s}
+.logo{font-weight:800;font-size:17px;padding:4px 10px 16px}.logo span{color:#58a6ff}
+.nav{display:block;width:100%;text-align:left;background:none;border:0;color:#9aa7b5;padding:11px 12px;border-radius:8px;font-size:14px;cursor:pointer;margin-bottom:3px}
+.nav:hover{background:#1a2438}.nav.on{background:#1f6feb;color:#fff}
+.side-foot{position:absolute;bottom:14px;left:14px;font-size:11px;color:#6b7785}
+#main{margin-left:220px;flex:1;padding:18px;min-width:0}
+#top{display:none;align-items:center;gap:10px;margin-bottom:12px}
+h2{margin:0 0 4px;font-size:20px}.sub{color:#8b949e;font-size:12px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-bottom:18px}
+.card{background:#111826;border:1px solid #1f2a3d;border-radius:12px;padding:14px}.n{font-size:22px;font-weight:700}.l{font-size:12px;color:#8b949e;margin-top:3px}
+.box{background:#111826;border:1px solid #1f2a3d;border-radius:12px;padding:14px;margin-bottom:14px}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px;border-bottom:1px solid #1f2a3d;white-space:nowrap}th{color:#8b949e;font-weight:600}
+button.a{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 10px;font-size:12px;cursor:pointer}
+.r{background:#da3633!important;border-color:#da3633!important}.g{background:#238636!important;border-color:#238636!important}.b{background:#1f6feb!important;border-color:#1f6feb!important}
+input,textarea{background:#0b0f17;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:9px;font-size:13px;width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.row input{flex:1;min-width:120px}
+.tag{padding:2px 8px;border-radius:20px;font-size:11px}.on{}.t-on{background:#12361f;color:#3fb950}.t-off{background:#2a2f38;color:#8b949e}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}.bars{display:flex;align-items:flex-end;gap:8px;height:130px;margin-top:12px}
+.bc{flex:1;text-align:center;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}.bc i{font-style:normal;font-size:11px;color:#9aa7b5}.bc small{font-size:10px;color:#6b7785}
+.bar{width:100%;background:linear-gradient(#58a6ff,#1f6feb);border-radius:5px 5px 0 0}.hb{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px}.hb span{width:56px;overflow:hidden;text-overflow:ellipsis}
+.hb div{flex:1;background:#1a2438;border-radius:4px;height:8px}.hb div div{background:#1f6feb;height:8px}.hb em{font-style:normal;color:#9aa7b5;width:28px;text-align:right}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);padding:10px 18px;border-radius:8px;display:none;font-size:13px;z-index:99}
+@media(max-width:760px){#side{left:-230px}#side.open{left:0}#main{margin-left:0}#top{display:flex}}
+body{background:radial-gradient(circle at top,#1d1633,#07070d)}#side,.card,.box{background:#14121f;border-color:#6d5a1e}.n,.logo span{color:#f5c542}.card,.box{box-shadow:0 6px 24px #0008}.nav.on{background:linear-gradient(90deg,#b8860b,#f5c542);color:#111}
+</style></head><body>
+<div id="side"><div class="logo">🚀 Gloud <span>Hosting</span></div>
+<button class="nav on" data-p="over">📊 Overview</button><button class="nav" data-p="bots">🤖 Running Bots</button>
+<button class="nav" data-p="files">📁 All Files</button><button class="nav" data-p="users">👥 Users</button>
+<button class="nav" data-p="cast">📢 Broadcast</button><button class="nav" data-p="set">⚙️ Settings</button>
+<a class="nav" href="/" style="text-decoration:none">🌐 Website</a></div>
+<div id="main"><div id="top"><button class="a b" onclick="$('side').classList.toggle('open')">☰ Menu</button><b>Gloud Hosting</b></div>
+<h2 id="ttl"></h2><div class="sub" id="st"></div><div id="view"></div></div><div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);let D=null,P='over',Q='';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(m,ok=true){const t=$('toast');t.textContent=m;t.style.background=ok?'#238636':'#da3633';t.style.display='block';setTimeout(()=>t.style.display='none',2600)}
+async function act(b){try{const r=await fetch('/admin/action',{method:'POST',headers:{'Content-Type':'application/json','X-Panel':'1'},body:JSON.stringify(b)});const j=await r.json();toast(j.msg||'Done',j.ok);load()}catch(e){toast('Error',false)}}
+document.querySelectorAll('button.nav').forEach(b=>b.onclick=()=>{P=b.dataset.p;document.querySelectorAll('button.nav').forEach(x=>x.classList.toggle('on',x==b));$('side').classList.remove('open');render()});
+const card=(l,n)=>`<div class="card"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`;
+function bots(){return `<div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Start</th><th></th></tr>`+(D.running.map(r=>`<tr><td>${r.owner}</td><td>${esc(r.file)}</td><td>${esc(r.type)}</td><td>${esc(r.since)}</td><td><button class="a r" onclick='act({action:"stop_script",key:${JSON.stringify(r.key)}})'>Stop</button></td></tr>`).join('')||'<tr><td colspan=5>Koi bot nahi chal raha</td></tr>')+`</table></div>`}
+function render(){if(!D)return;const T={over:'Overview',bots:'Running Bots',files:'All Files',users:'Users',cast:'Broadcast',set:'Settings'};$('ttl').textContent=T[P];
+$('st').textContent=(D.locked?'🔒 Maintenance mode':'✅ Bot active')+' • uptime '+D.uptime+' • auto-refresh 15s';let h='';
+if(P=='over'){const mx=Math.max(1,...D.joins7.map(x=>x[1])),tt=Math.max(1,...Object.values(D.types));
+h=`<div class="grid">${card('👥 Total Members',D.total_users)}${card('🆕 New today',D.new_today)}${card('🔥 Active 24h',D.active24)}${card('🟢 Bots running',D.running_now)}${card('📁 Files',D.total_files)}${card('🚫 Banned',D.banned)}${card('👑 Admins',D.admins)}${card('📤 Uploads',D.uploads)}${card('📥 Downloads',D.downloads)}${card('▶️ Script runs',D.runs)}${card('🧠 RAM MB',D.ram_mb)}${card('⚙️ CPU %',D.cpu)}</div>
+<div class="two"><div class="box"><b>📈 New members (7 days)</b><div class="bars">${D.joins7.map(x=>`<div class="bc"><i>${x[1]}</i><div class="bar" style="height:${8+x[1]/mx*80}px"></div><small>${x[0]}</small></div>`).join('')}</div></div>
+<div class="box"><b>🗂 File types</b>${Object.entries(D.types).map(([k,v])=>`<div class="hb"><span>${esc(k)}</span><div><div style="width:${v/tt*100}%"></div></div><em>${v}</em></div>`).join('')||'<p class="sub">Abhi koi file nahi</p>'}
+<b style="display:block;margin-top:14px">🏆 Top users (files)</b>${D.top.map(t=>`<div class="hb"><span>${t[0]}</span><div><div style="width:${t[1]/Math.max(1,D.top[0][1])*100}%"></div></div><em>${t[1]}</em></div>`).join('')||'<p class="sub">-</p>'}</div></div>
+<h3>🤖 Abhi chal rahe bots</h3>`+bots()}
+if(P=='bots')h=bots();
+if(P=='files')h=`<input placeholder="🔍 Search file or user ID..." value="${esc(Q)}" oninput="Q=this.value;render()" style="margin-bottom:10px"><div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Status</th></tr>`+(D.files_list.filter(f=>(f.name+f.owner).toLowerCase().includes(Q.toLowerCase())).map(f=>`<tr><td>${f.owner}</td><td>${esc(f.name)}</td><td>${esc(f.type)}</td><td><span class="tag ${f.on?'t-on':'t-off'}">${f.on?'Running':'Stopped'}</span></td></tr>`).join('')||'<tr><td colspan=4>Koi file nahi</td></tr>')+`</table></div>`;
+if(P=='users')h=`<input placeholder="🔍 User ID search..." value="${esc(Q)}" oninput="Q=this.value;render()" style="margin-bottom:10px"><div class="box wrap"><table><tr><th>User ID</th><th>Joined</th><th>Last active</th><th>Files</th><th>Run</th><th>Tags</th><th></th></tr>`+(D.users.filter(u=>String(u.id).includes(Q)).map(u=>`<tr><td>${u.id}</td><td>${esc(u.joined)}</td><td>${esc(u.last)}</td><td>${u.files}</td><td>${u.running}</td><td>${u.banned?'🚫':''}${u.admin?'👑':''}</td><td>${u.banned?`<button class="a g" onclick="act({action:'unban',user_id:${u.id}})">Unban</button>`:`<button class="a r" onclick="act({action:'ban',user_id:${u.id}})">Ban</button>`} <button class="a" onclick="act({action:'stop_user',user_id:${u.id}})">Stop bots</button></td></tr>`).join('')||'<tr><td colspan=7>Koi user nahi</td></tr>')+`</table></div>`;
+if(P=='cast')h=`<div class="box"><b>📢 Message all users</b><textarea id="bc" rows="5" placeholder="Write a message..." style="margin:10px 0"></textarea><button class="a b" onclick="cast()">Send to all users</button></div>`;
+if(P=='set')h=`<div class="box"><b>Bot control</b><div class="row" style="margin-top:10px"><button class="a b" onclick="act({action:'lock'})">🔒 Lock / Unlock bot</button><button class="a r" onclick="if(confirm('Saare bots stop karein?'))act({action:'stop_all'})">🛑 Stop ALL bots</button></div></div><div class="box"><b>Manual ban / unban</b><div class="row" style="margin-top:10px"><input id="uid" placeholder="User ID" inputmode="numeric"><button class="a r" onclick="m('ban')">Ban</button><button class="a g" onclick="m('unban')">Unban</button></div></div>`;
+$('view').innerHTML=h;const i=document.querySelector('#view input[oninput]');if(i&&Q){i.focus();i.setSelectionRange(Q.length,Q.length)}}
+function m(a){const u=$('uid').value.trim();if(!u)return toast('User ID daalo',false);act({action:a,user_id:u})}
+function cast(){const t=$('bc').value.trim();if(!t)return toast('Message likho',false);if(confirm('Sabko bhejein?')){act({action:'broadcast',text:t});$('bc').value=''}}
+async function load(){try{D=await (await fetch('/admin/api')).json();const a=document.activeElement;if(a&&(a.tagName=='TEXTAREA'||a.id=='uid'))return;render()}catch(e){$('st').textContent='Load error'}}
+load();setInterval(load,15000);
+</script></body></html>"""
+
+async def admin_page(request):
+    if not _auth_ok(request):
+        return _deny()
+    return web.Response(text=ADMIN_HTML, content_type='text/html')
+
+LANDING_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bot Hosting</title>
+<style>body{font-family:sans-serif;background:#0f1621;color:#fff;text-align:center;padding:48px 16px}a{display:inline-block;margin:6px;padding:12px 22px;border-radius:8px;background:#2e9e4f;color:#fff;text-decoration:none}</style></head>
+<body><h1>Host your Telegram bot 24/7</h1><p>Upload Python or Node.js code from Telegram.</p><a href="__BOTLINK__">Open Bot</a><a href="__CHANNEL__">Updates</a></body></html>"""
+
+async def landing_page(request):
+    global _BOT_USERNAME
+    if not _BOT_USERNAME:
+        try:
+            _BOT_USERNAME = (await bot.get_me()).username
+        except Exception:
+            _BOT_USERNAME = ''
+    ch = UPDATE_CHANNEL if UPDATE_CHANNEL.startswith('http') else 'https://t.me/' + UPDATE_CHANNEL.lstrip('@')
+    page = (LANDING_HTML.replace('__BOTLINK__', f'https://t.me/{_BOT_USERNAME}' if _BOT_USERNAME else ch)
+            .replace('__CHANNEL__', html_lib.escape(ch))
+            .replace('__OWNER__', html_lib.escape(YOUR_USERNAME.lstrip('@')))
+            .replace('__USERS__', str(len(active_users))).replace('__RUNNING__', str(len(_running_list())))
+            .replace('__FILES__', str(sum(len(f) for f in user_files.values()))))
+    return web.Response(text=page, content_type='text/html')
+
+async def keep_alive():
+    """Render free service ko sone se bachane ke liye khud ko ping karta hai"""
+    url = os.getenv('RENDER_EXTERNAL_URL')
+    if not url:
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url + '/health', timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    logger.info(f"Keep-alive ping: {r.status}")
+        except Exception as e:
+            logger.warning(f"Keep-alive failed: {e}")
+        await asyncio.sleep(600)  # har 10 minute
+
+async def web_server():
+    app = web.Application()
+    
+    async def health(request):
+        return web.Response(text="ok")
+    
+    app.router.add_get('/', landing_page)
+    app.router.add_get('/health', health)
+    app.router.add_get('/admin', admin_page)
+    app.router.add_get('/admin/api', panel_api)
+    app.router.add_post('/admin/action', panel_action)
+    
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv('PORT', 5000))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    logger.info(f"🌐 Web server started on port {port}")
+
+async def main():
+    logger.info("🚀 Starting Advanced File Host Bot...")
+    
+    asyncio.create_task(web_server())
+    asyncio.create_task(keep_alive())
+    asyncio.create_task(scheduler())
+    
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
